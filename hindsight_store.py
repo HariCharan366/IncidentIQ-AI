@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -16,13 +18,19 @@ DEFAULT_HINDSIGHT_BASE_URL = "https://api.hindsight.vectorize.io"
 DEFAULT_HINDSIGHT_BANK_ID = "incident-response-bank"
 RETAIN_MISSION = (
     "Extract and preserve technical incident details: exact error signatures, "
-    "status codes, affected services or libraries, root causes, and concrete "
-    "remediation steps or commands."
+    "status codes, affected services or libraries, root causes, concrete "
+    "remediation steps or commands, and whether an attempted solution was "
+    "successful or unsuccessful."
 )
+VALID_OUTCOMES = frozenset({"successful", "unsuccessful"})
 
 
 class HindsightStoreError(Exception):
     """Raised when Hindsight configuration, network, or API calls fail."""
+
+
+class DuplicateFeedbackError(HindsightStoreError):
+    """Raised when identical resolution feedback has already been submitted."""
 
 
 @dataclass(frozen=True)
@@ -49,13 +57,46 @@ class RecalledIncident:
     chunk_text: str | None = None
     matched_facts: tuple[str, ...] = ()
     is_saved_fix: bool = False
+    outcome: str | None = None
+    outcome_timestamp: str | None = None
     semantic_score: float | None = None
     keyword_score: float | None = None
     final_score: float | None = None
 
 
+@dataclass(frozen=True)
+class FeedbackRecord:
+    """Result returned when resolution feedback is saved to Hindsight."""
+
+    document_id: str
+    incident_id: str
+    outcome: str
+    timestamp: str
+
+
+def generate_incident_id(error_text: str) -> str:
+    """Create a deterministic, readable incident ID from an error message."""
+    digest = hashlib.sha256(error_text.strip().encode("utf-8")).hexdigest()[:8].upper()
+    return f"INC-{digest}"
+
+
+def get_incident_outcome(item: RecalledIncident) -> str | None:
+    """Extract normalized resolution outcome ('successful' | 'unsuccessful' | None)."""
+    raw = (item.outcome or item.metadata.get("outcome") or "").strip().lower()
+    if raw in VALID_OUTCOMES:
+        return raw
+    ctx = (item.context or "").strip().lower()
+    if ctx == "resolution_feedback_successful":
+        return "successful"
+    if ctx == "resolution_feedback_unsuccessful":
+        return "unsuccessful"
+    return None
+
+
 def is_saved_fix_incident(item: RecalledIncident) -> bool:
     """Return True if a recalled memory came from a user-saved resolved fix."""
+    if get_incident_outcome(item) is not None:
+        return False
     if item.is_saved_fix:
         return True
     if (item.context or "").strip() == "resolved_incident":
@@ -68,19 +109,74 @@ def is_saved_fix_incident(item: RecalledIncident) -> bool:
 
 
 def _incident_group_key(item: RecalledIncident) -> str:
-    inc_id = item.metadata.get("incident_id", "").strip()
-    if inc_id:
-        return f"inc:{inc_id}"
+    # Prefer document_id so distinct documents (e.g., separate feedback attempts
+    # on the same incident_id) never collide or mix outcomes.
     doc_id = (item.document_id or "").strip()
     if doc_id:
         return f"doc:{doc_id}"
+    inc_id = item.metadata.get("incident_id", "").strip()
+    if inc_id:
+        return f"inc:{inc_id}"
     chunk = (item.chunk_text or "").strip()
     if chunk:
         return f"chunk:{hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]}"
     return f"mem:{item.memory_id}"
 
 
-def _is_relevant_saved_fix(
+_MENTIONED_INCIDENT_RE = re.compile(r"\b(INC-[A-Z0-9-]+)\b")
+
+
+def is_redundant_observation(
+    item: RecalledIncident,
+    covered_incident_ids: set[str],
+) -> bool:
+    """Return True if a bare observation duplicates an incident already backed by a full document."""
+    if item.fact_type != "observation" or item.document_id or item.metadata:
+        return False
+    mentioned = set(_MENTIONED_INCIDENT_RE.findall(item.text or ""))
+    return bool(mentioned and mentioned.intersection(covered_incident_ids))
+
+
+def detect_conflicting_incidents(items: list[RecalledIncident]) -> set[str]:
+    """Return incident IDs with conflicting (both successful and unsuccessful) outcomes."""
+    outcomes_by_inc: dict[str, set[str]] = {}
+    outcomes_by_err_fix: dict[tuple[str, str], set[str]] = {}
+    for item in items:
+        outcome = get_incident_outcome(item)
+        if outcome not in VALID_OUTCOMES:
+            continue
+        inc_id = item.metadata.get("incident_id", "").strip()
+        if inc_id:
+            outcomes_by_inc.setdefault(inc_id, set()).add(outcome)
+        err = item.metadata.get("error", "").strip().lower()
+        sol = (
+            item.metadata.get("attempted_solution")
+            or item.metadata.get("fix")
+            or ""
+        ).strip().lower()
+        if err and sol:
+            outcomes_by_err_fix.setdefault((err, sol), set()).add(outcome)
+
+    conflicting: set[str] = {
+        inc_id for inc_id, outs in outcomes_by_inc.items() if len(outs) > 1
+    }
+    conflicting_pairs = {
+        pair for pair, outs in outcomes_by_err_fix.items() if len(outs) > 1
+    }
+    for item in items:
+        err = item.metadata.get("error", "").strip().lower()
+        sol = (
+            item.metadata.get("attempted_solution")
+            or item.metadata.get("fix")
+            or ""
+        ).strip().lower()
+        inc_id = item.metadata.get("incident_id", "").strip()
+        if err and sol and (err, sol) in conflicting_pairs and inc_id:
+            conflicting.add(inc_id)
+    return conflicting
+
+
+def _is_relevant_priority_item(
     semantic_score: float | None,
     keyword_score: float | None,
     final_score: float | None,
@@ -95,14 +191,24 @@ def _is_relevant_saved_fix(
 
 
 def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledIncident]:
-    """Deduplicate Hindsight recall facts by incident and prioritize relevant saved fixes."""
+    """Deduplicate Hindsight recall facts by incident/attempt and prioritize relevant outcomes."""
     if not items:
         return []
 
+    covered_incident_ids = {
+        item.metadata.get("incident_id", "").strip()
+        for item in items
+        if item.document_id and item.metadata.get("incident_id", "").strip()
+    }
+
     buckets: dict[str, dict[str, Any]] = {}
     for rank, item in enumerate(items):
+        if is_redundant_observation(item, covered_incident_ids):
+            continue
         key = _incident_group_key(item)
         saved_flag = is_saved_fix_incident(item)
+        outcome = get_incident_outcome(item)
+        outcome_ts = item.outcome_timestamp or item.metadata.get("outcome_timestamp")
         if key not in buckets:
             buckets[key] = {
                 "best_rank": rank,
@@ -116,12 +222,18 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
                 "context": item.context,
                 "document_id": item.document_id,
                 "is_saved_fix": saved_flag,
+                "outcome": outcome,
+                "outcome_timestamp": outcome_ts,
                 "semantic": item.semantic_score,
                 "keyword": item.keyword_score,
                 "final": item.final_score,
             }
         bucket = buckets[key]
         bucket["is_saved_fix"] = bucket["is_saved_fix"] or saved_flag
+        if not bucket["outcome"] and outcome:
+            bucket["outcome"] = outcome
+        if not bucket["outcome_timestamp"] and outcome_ts:
+            bucket["outcome_timestamp"] = outcome_ts
         if saved_flag and item.context == "resolved_incident":
             bucket["context"] = "resolved_incident"
         if not bucket["document_id"] and item.document_id:
@@ -157,6 +269,8 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
     for bucket in buckets.values():
         first: RecalledIncident = bucket["first"]
         facts = tuple(bucket["facts"]) if bucket["facts"] else (first.text,)
+        outcome_val = bucket["outcome"]
+        saved_val = bucket["is_saved_fix"] and outcome_val is None
         merged = RecalledIncident(
             memory_id=first.memory_id,
             text=facts[0],
@@ -167,23 +281,54 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
             entities=bucket["entities"],
             chunk_text=bucket["chunk_text"],
             matched_facts=facts,
-            is_saved_fix=bucket["is_saved_fix"],
+            is_saved_fix=saved_val,
+            outcome=outcome_val,
+            outcome_timestamp=bucket["outcome_timestamp"],
             semantic_score=bucket["semantic"],
             keyword_score=bucket["keyword"],
             final_score=bucket["final"],
         )
-        priority = (
-            0
-            if bucket["is_saved_fix"]
-            and _is_relevant_saved_fix(
-                bucket["semantic"], bucket["keyword"], bucket["final"]
-            )
-            else 1
+        is_relevant = _is_relevant_priority_item(
+            bucket["semantic"], bucket["keyword"], bucket["final"]
         )
+        if is_relevant and (outcome_val == "successful" or saved_val):
+            priority = 0
+        elif is_relevant and outcome_val == "unsuccessful":
+            priority = 1
+        else:
+            priority = 2
         grouped_entries.append((priority, bucket["best_rank"], merged))
 
     grouped_entries.sort(key=lambda entry: (entry[0], entry[1]))
     return [entry[2] for entry in grouped_entries]
+
+
+def format_feedback_content(
+    incident_id: str,
+    error: str,
+    root_cause: str,
+    attempted_solution: str,
+    outcome: str,
+    supporting_context: str,
+    timestamp: str,
+) -> str:
+    """Format resolution outcome feedback so Hindsight clearly distinguishes outcomes."""
+    outcome_desc = (
+        "SUCCESSFUL (verified to have resolved the incident)"
+        if outcome == "successful"
+        else "UNSUCCESSFUL (failed to resolve the incident; do not blindly repeat)"
+    )
+    lines = [
+        f"Incident ID: {incident_id.strip()}",
+        f"Resolution Outcome: {outcome_desc}",
+        f"Recorded At: {timestamp}",
+        f"Original Incident Error: {error.strip()}",
+        f"Root Cause: {root_cause.strip()}",
+        f"Attempted Solution: {attempted_solution.strip()}",
+    ]
+    if supporting_context.strip():
+        lines.append(f"Supporting Context: {supporting_context.strip()}")
+    return "\n".join(lines)
 
 
 def format_incident_content(
@@ -310,6 +455,7 @@ class IncidentMemoryStore:
         self.bank_id = resolved_bank_id
         self.timeout = timeout
         self._client_factory = client_factory
+        self._submitted_feedback_keys: set[str] = set()
 
     def _validate_credentials(self) -> None:
         if _is_cloud_url(self.base_url) and not self.api_key:
@@ -434,16 +580,34 @@ class IncidentMemoryStore:
             keyword_score = getattr(scores, "keyword", None) if scores else None
             final_score = getattr(scores, "final", None) if scores else None
 
+            raw_outcome = metadata.get("outcome", "").strip().lower()
+            ctx_val = getattr(item, "context", None)
+            if raw_outcome not in VALID_OUTCOMES:
+                if ctx_val == "resolution_feedback_successful":
+                    raw_outcome = "successful"
+                elif ctx_val == "resolution_feedback_unsuccessful":
+                    raw_outcome = "unsuccessful"
+                else:
+                    raw_outcome = ""
+
+            raw_outcome_ts = (
+                metadata.get("outcome_timestamp")
+                or (getattr(item, "occurred_start", None) if raw_outcome else None)
+            )
+            outcome_ts_str = str(raw_outcome_ts) if raw_outcome_ts else None
+
             recalled.append(
                 RecalledIncident(
                     memory_id=str(getattr(item, "id", "")),
                     text=str(getattr(item, "text", "")),
                     fact_type=str(getattr(item, "type", "world")),
-                    context=getattr(item, "context", None),
+                    context=ctx_val,
                     document_id=getattr(item, "document_id", None),
                     metadata=metadata,
                     entities=entities,
                     chunk_text=chunk_text,
+                    outcome=raw_outcome or None,
+                    outcome_timestamp=outcome_ts_str,
                     semantic_score=semantic_score,
                     keyword_score=keyword_score,
                     final_score=final_score,
@@ -496,3 +660,97 @@ class IncidentMemoryStore:
             return document_id
         except Exception as exc:
             raise _translate_hindsight_error("saving resolved incident", exc) from exc
+
+    def save_resolution_feedback(
+        self,
+        incident_id: str,
+        error: str,
+        root_cause: str,
+        suggested_fix: str,
+        outcome: str,
+        supporting_context: str = "",
+        timestamp: str | None = None,
+    ) -> FeedbackRecord:
+        """Retain resolution feedback (successful or unsuccessful) for an incident in Hindsight."""
+        clean_id = incident_id.strip()
+        clean_error = error.strip()
+        clean_root_cause = root_cause.strip()
+        clean_fix = suggested_fix.strip()
+        clean_outcome = outcome.strip().lower()
+        clean_context = supporting_context.strip()
+
+        if not clean_id:
+            raise HindsightStoreError("Cannot save feedback: incident ID is missing.")
+        if not clean_error or not clean_root_cause or not clean_fix:
+            raise HindsightStoreError(
+                "Error, root cause, and suggested solution are required to save resolution feedback."
+            )
+        if clean_outcome not in VALID_OUTCOMES:
+            raise HindsightStoreError(
+                f"Invalid resolution outcome '{outcome}'. Expected 'successful' or 'unsuccessful'."
+            )
+
+        submission_key = hashlib.sha256(
+            f"{clean_id}\n{clean_error}\n{clean_fix}".encode("utf-8")
+        ).hexdigest()
+        if submission_key in self._submitted_feedback_keys:
+            raise DuplicateFeedbackError(
+                "Resolution feedback for this incident and suggested solution has already been submitted."
+            )
+
+        resolved_timestamp = (
+            timestamp.strip()
+            if timestamp and timestamp.strip()
+            else datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        )
+        doc_digest = hashlib.sha256(
+            f"{clean_id}\n{clean_error}\n{clean_fix}\n{clean_outcome}".encode("utf-8")
+        ).hexdigest()[:12]
+        document_id = f"feedback-{clean_outcome}-{doc_digest}"
+        context_label = (
+            "resolution_feedback_successful"
+            if clean_outcome == "successful"
+            else "resolution_feedback_unsuccessful"
+        )
+
+        content = format_feedback_content(
+            incident_id=clean_id,
+            error=clean_error,
+            root_cause=clean_root_cause,
+            attempted_solution=clean_fix,
+            outcome=clean_outcome,
+            supporting_context=clean_context,
+            timestamp=resolved_timestamp,
+        )
+
+        try:
+            with self._open_client() as client:
+                client.retain(
+                    bank_id=self.bank_id,
+                    content=content,
+                    timestamp=resolved_timestamp,
+                    context=context_label,
+                    document_id=document_id,
+                    metadata={
+                        "incident_id": clean_id,
+                        "error": clean_error,
+                        "root_cause": clean_root_cause,
+                        "fix": clean_fix,
+                        "attempted_solution": clean_fix,
+                        "outcome": clean_outcome,
+                        "outcome_timestamp": resolved_timestamp,
+                        "supporting_context": clean_context,
+                        "source": "resolution_feedback",
+                    },
+                    retain_async=False,
+                )
+        except Exception as exc:
+            raise _translate_hindsight_error("saving resolution feedback", exc) from exc
+
+        self._submitted_feedback_keys.add(submission_key)
+        return FeedbackRecord(
+            document_id=document_id,
+            incident_id=clean_id,
+            outcome=clean_outcome,
+            timestamp=resolved_timestamp,
+        )

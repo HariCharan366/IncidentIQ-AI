@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import streamlit as st
@@ -11,11 +12,17 @@ from agent import (
     IncidentResponseAgent,
     IncidentSuggestion,
     format_suggested_fix,
+    format_unconfirmed_observation_text,
+    is_unconfirmed_observation,
 )
 from hindsight_store import (
+    DuplicateFeedbackError,
     HindsightStoreError,
     IncidentMemoryStore,
     RecalledIncident,
+    detect_conflicting_incidents,
+    generate_incident_id,
+    get_incident_outcome,
     group_recalled_incidents,
     is_saved_fix_incident,
 )
@@ -39,12 +46,103 @@ def _get_agent() -> IncidentResponseAgent:
 
 def _init_session_state() -> None:
     st.session_state.setdefault("analysis_by_error", {})
+    st.session_state.setdefault("submitted_feedback", {})
     st.session_state.setdefault("save_root_cause", "")
     st.session_state.setdefault("save_fix", "")
     st.session_state.setdefault("last_error_key", "")
 
 
-def _render_suggestion_card(title: str, suggestion: IncidentSuggestion) -> None:
+def _feedback_key(incident_id: str, error_text: str, suggested_fix: str) -> str:
+    return hashlib.sha256(
+        f"{incident_id.strip()}\n{error_text.strip()}\n{suggested_fix.strip()}".encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def _render_feedback_controls(
+    suggestion: IncidentSuggestion,
+    mode_key: str,
+    clean_error: str,
+    incident_id: str,
+    recalled: list[RecalledIncident],
+    store: IncidentMemoryStore,
+) -> None:
+    if not clean_error or not incident_id.strip() or not suggestion.suggested_fix.strip():
+        return
+
+    fb_key = _feedback_key(incident_id, clean_error, suggestion.suggested_fix)
+    existing = st.session_state["submitted_feedback"].get(fb_key)
+    already_submitted = existing is not None
+
+    st.caption(f"Resolution Feedback (Incident `{incident_id}`)")
+    btn_col1, btn_col2 = st.columns(2)
+    with btn_col1:
+        mark_success = st.button(
+            "Mark as Successful",
+            key=f"feedback_success_{mode_key}",
+            disabled=already_submitted,
+            use_container_width=True,
+        )
+    with btn_col2:
+        mark_unsuccess = st.button(
+            "Mark as Unsuccessful",
+            key=f"feedback_fail_{mode_key}",
+            disabled=already_submitted,
+            use_container_width=True,
+        )
+
+    if mark_success or mark_unsuccess:
+        if already_submitted:
+            st.warning("Feedback has already been submitted for this suggested solution.")
+        else:
+            selected_outcome = "successful" if mark_success else "unsuccessful"
+            refs = [
+                m.metadata.get("incident_id") or m.document_id or ""
+                for m in recalled[:3]
+            ]
+            ref_str = ", ".join(r for r in refs if r) or "none"
+            supporting_context = (
+                f"mode={'Memory ON' if suggestion.used_memory else 'Memory OFF'}; "
+                f"recalled_refs={ref_str}"
+            )
+            with st.spinner("Saving resolution feedback to Hindsight..."):
+                try:
+                    record = store.save_resolution_feedback(
+                        incident_id=incident_id,
+                        error=clean_error,
+                        root_cause=suggestion.root_cause,
+                        suggested_fix=suggestion.suggested_fix,
+                        outcome=selected_outcome,
+                        supporting_context=supporting_context,
+                    )
+                    st.session_state["submitted_feedback"][fb_key] = {
+                        "outcome": record.outcome,
+                        "document_id": record.document_id,
+                        "incident_id": record.incident_id,
+                        "timestamp": record.timestamp,
+                    }
+                    st.rerun()
+                except DuplicateFeedbackError as exc:
+                    st.warning(str(exc))
+                except HindsightStoreError as exc:
+                    st.error(str(exc))
+
+    if existing is not None:
+        outcome_label = "Successful" if existing["outcome"] == "successful" else "Unsuccessful"
+        st.success(
+            f"Feedback saved: **{outcome_label}** for `{existing['incident_id']}` "
+            f"({existing['document_id']} at {existing['timestamp']})."
+        )
+
+
+def _render_suggestion_card(
+    title: str,
+    suggestion: IncidentSuggestion,
+    mode_key: str,
+    clean_error: str,
+    incident_id: str,
+    recalled: list[RecalledIncident],
+    store: IncidentMemoryStore,
+) -> None:
     st.subheader(title)
     st.caption(
         f"Model: `{suggestion.model}` | "
@@ -59,9 +157,30 @@ def _render_suggestion_card(title: str, suggestion: IncidentSuggestion) -> None:
     st.markdown(suggestion.root_cause)
     st.markdown("**Suggested Fix**")
     st.markdown(format_suggested_fix(suggestion.suggested_fix))
+    if suggestion.historical_facts:
+        st.markdown("**Explicitly Stored Facts**")
+        st.info(suggestion.historical_facts)
+    if suggestion.unconfirmed_observations:
+        st.markdown("**Unconfirmed Observations**")
+        st.caption("Consolidated Hindsight observations (not independently verified)")
+        st.info(suggestion.unconfirmed_observations)
+    if suggestion.ai_hypotheses:
+        st.markdown("**AI-Generated Hypotheses**")
+        st.markdown(suggestion.ai_hypotheses)
+    if suggestion.unknown_information:
+        st.markdown("**Unknown Information**")
+        st.warning(suggestion.unknown_information)
     if suggestion.notes:
         st.markdown("**Notes / References**")
         st.info(suggestion.notes)
+    _render_feedback_controls(
+        suggestion=suggestion,
+        mode_key=mode_key,
+        clean_error=clean_error,
+        incident_id=incident_id,
+        recalled=recalled,
+        store=store,
+    )
 
 
 def _render_recalled_incidents(recalled: list[RecalledIncident], note: str | None) -> None:
@@ -73,21 +192,56 @@ def _render_recalled_incidents(recalled: list[RecalledIncident], note: str | Non
         st.info("Hindsight did not return any matching past incidents for this error.")
         return
 
+    conflicting_ids = detect_conflicting_incidents(grouped)
+    has_conflict = bool(conflicting_ids)
+    record_items = [m for m in grouped if not is_unconfirmed_observation(m)]
+    observation_items = [m for m in grouped if is_unconfirmed_observation(m)]
+
     with st.expander(f"Recalled Similar Incidents ({len(grouped)})", expanded=True):
-        for idx, mem in enumerate(grouped, start=1):
+        if conflicting_ids:
+            st.warning(
+                f"Conflicting historical outcomes detected for {', '.join(sorted(conflicting_ids))}: "
+                "both successful and unsuccessful attempts exist. Do not treat any solution as verified "
+                "as successful without verifying it in your environment."
+            )
+        for idx, mem in enumerate(record_items, start=1):
             ref = mem.metadata.get("incident_id") or mem.document_id or f"memory-{idx}"
+            outcome = get_incident_outcome(mem)
             saved_fix = is_saved_fix_incident(mem)
-            badge = "Newly Saved Fix" if saved_fix else "Past Incident"
+            in_conflict = ref in conflicting_ids
 
             with st.container(border=True):
-                if saved_fix:
-                    st.markdown(f"**{idx}. 🆕 {badge}** — `{ref}`")
+                if outcome == "successful":
+                    if in_conflict:
+                        st.markdown(f"**{idx}. ✅ Successful Attempt (Conflicting Outcomes)** — `{ref}`")
+                        fix_heading = "**Recorded Successful Attempt (Not Verified — Conflicting Evidence)**"
+                    else:
+                        st.markdown(f"**{idx}. ✅ Previously Successful** — `{ref}`")
+                        fix_heading = "**Verified Successful Solution**"
+                elif outcome == "unsuccessful":
+                    if in_conflict:
+                        st.markdown(f"**{idx}. ❌ Unsuccessful Attempt (Conflicting Outcomes)** — `{ref}`")
+                    else:
+                        st.markdown(f"**{idx}. ❌ Previously Unsuccessful** — `{ref}`")
+                    st.warning(
+                        "This attempted solution previously failed to resolve a similar incident. "
+                        "Review why it failed before retrying."
+                    )
+                    fix_heading = "**Unsuccessful Attempted Solution**"
+                elif saved_fix:
+                    st.markdown(f"**{idx}. 🆕 Newly Saved Fix** — `{ref}`")
+                    fix_heading = "**Recorded Fix**"
                 else:
-                    st.markdown(f"**{idx}. {badge}** — `{ref}`")
+                    st.markdown(f"**{idx}. Past Incident** — `{ref}`")
+                    fix_heading = "**Recorded Fix**"
 
                 err_text = mem.metadata.get("error", "").strip()
                 cause_text = mem.metadata.get("root_cause", "").strip()
-                fix_text = mem.metadata.get("fix", "").strip()
+                fix_text = (
+                    mem.metadata.get("attempted_solution")
+                    or mem.metadata.get("fix")
+                    or ""
+                ).strip()
 
                 if err_text:
                     st.markdown("**Error**")
@@ -95,7 +249,7 @@ def _render_recalled_incidents(recalled: list[RecalledIncident], note: str | Non
                 if cause_text:
                     st.markdown(f"**Root Cause:** {cause_text}")
                 if fix_text:
-                    st.markdown("**Recorded Fix**")
+                    st.markdown(fix_heading)
                     st.markdown(format_suggested_fix(fix_text))
                 if not (err_text or cause_text or fix_text):
                     facts = mem.matched_facts or (mem.text,)
@@ -104,9 +258,27 @@ def _render_recalled_incidents(recalled: list[RecalledIncident], note: str | Non
                     if mem.chunk_text:
                         st.caption(mem.chunk_text)
                 else:
+                    meta_parts: list[str] = []
+                    ts = mem.outcome_timestamp or mem.metadata.get("outcome_timestamp")
+                    if ts:
+                        meta_parts.append(f"Recorded: {ts}")
                     facts = [f for f in (mem.matched_facts or (mem.text,)) if f]
                     if facts:
-                        st.caption("Hindsight summary: " + " • ".join(facts[:2]))
+                        meta_parts.append("Hindsight summary: " + " • ".join(facts[:2]))
+                    if meta_parts:
+                        st.caption(" | ".join(meta_parts))
+
+        if observation_items:
+            st.markdown("**Unconfirmed Observations (Outcome Not Independently Verified)**")
+            for obs_idx, obs in enumerate(observation_items, start=1):
+                ref = obs.document_id or f"observation-{obs_idx}"
+                with st.container(border=True):
+                    st.markdown(f"**{obs_idx}. Unconfirmed Observation** — `{ref}`")
+                    facts = obs.matched_facts or (obs.text,)
+                    for fact in facts:
+                        st.write(
+                            format_unconfirmed_observation_text(fact, has_conflict=has_conflict)
+                        )
 
 
 def main() -> None:
@@ -196,6 +368,7 @@ def main() -> None:
                             use_memory=use_memory,
                         )
                         entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
+                        entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
                         if use_memory:
                             entry["on"] = suggestion
                             entry["recalled"] = recalled
@@ -209,6 +382,10 @@ def main() -> None:
                         st.error(str(exc))
 
     current_entry = st.session_state["analysis_by_error"].get(clean_error, {})
+    current_incident_id = current_entry.get("incident_id") or (
+        generate_incident_id(clean_error) if clean_error else ""
+    )
+    current_recalled: list[RecalledIncident] = current_entry.get("recalled", [])
     on_suggestion: IncidentSuggestion | None = current_entry.get("on")
     off_suggestion: IncidentSuggestion | None = current_entry.get("off")
 
@@ -216,15 +393,47 @@ def main() -> None:
         st.divider()
         left_col, right_col = st.columns(2)
         with left_col:
-            _render_suggestion_card("With Hindsight Memory (ON)", on_suggestion)
+            _render_suggestion_card(
+                "With Hindsight Memory (ON)",
+                on_suggestion,
+                mode_key="on",
+                clean_error=clean_error,
+                incident_id=current_incident_id,
+                recalled=current_recalled,
+                store=store,
+            )
         with right_col:
-            _render_suggestion_card("Without Memory (OFF)", off_suggestion)
+            _render_suggestion_card(
+                "Without Memory (OFF)",
+                off_suggestion,
+                mode_key="off",
+                clean_error=clean_error,
+                incident_id=current_incident_id,
+                recalled=[],
+                store=store,
+            )
     elif on_suggestion:
         st.divider()
-        _render_suggestion_card("Suggested Fix (Memory ON)", on_suggestion)
+        _render_suggestion_card(
+            "Suggested Fix (Memory ON)",
+            on_suggestion,
+            mode_key="on",
+            clean_error=clean_error,
+            incident_id=current_incident_id,
+            recalled=current_recalled,
+            store=store,
+        )
     elif off_suggestion:
         st.divider()
-        _render_suggestion_card("Suggested Fix (Memory OFF)", off_suggestion)
+        _render_suggestion_card(
+            "Suggested Fix (Memory OFF)",
+            off_suggestion,
+            mode_key="off",
+            clean_error=clean_error,
+            incident_id=current_incident_id,
+            recalled=[],
+            store=store,
+        )
 
     if "recalled" in current_entry or current_entry.get("recall_note"):
         _render_recalled_incidents(

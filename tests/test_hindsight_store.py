@@ -7,8 +7,13 @@ from hindsight_client_api import exceptions as hindsight_exceptions
 from hindsight_store import (
     DEFAULT_HINDSIGHT_BANK_ID,
     DEFAULT_HINDSIGHT_BASE_URL,
+    DuplicateFeedbackError,
     HindsightStoreError,
     IncidentMemoryStore,
+    RecalledIncident,
+    detect_conflicting_incidents,
+    get_incident_outcome,
+    group_recalled_incidents,
 )
 
 
@@ -273,3 +278,215 @@ def test_save_resolved_incident_retains_with_deterministic_id():
     assert call["document_id"] == doc_id
     assert call["metadata"]["fix"] == "Fix Z"
     assert "Fix: Fix Z" in call["content"]
+
+
+def test_save_resolution_feedback_successful_and_unsuccessful_storage():
+    fake = FakeHindsightClient()
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+
+    ok_rec = store.save_resolution_feedback(
+        incident_id="INC-1001",
+        error="Redis OOM command not allowed",
+        root_cause="Keys lacked TTL and policy was noeviction",
+        suggested_fix="1. Run `redis-cli CONFIG SET maxmemory-policy allkeys-lru`",
+        outcome="successful",
+        supporting_context="mode=Memory ON; recalled_refs=INC-002",
+        timestamp="2026-12-16T16:30:00Z",
+    )
+    assert ok_rec.document_id.startswith("feedback-successful-")
+    assert ok_rec.outcome == "successful"
+    assert ok_rec.timestamp == "2026-12-16T16:30:00Z"
+
+    fail_rec = store.save_resolution_feedback(
+        incident_id="INC-1001",
+        error="Redis OOM command not allowed",
+        root_cause="Keys lacked TTL and policy was noeviction",
+        suggested_fix="1. Increase maxmemory by 100MB only",
+        outcome="unsuccessful",
+        supporting_context="mode=Memory OFF",
+        timestamp="2026-12-16T16:31:00Z",
+    )
+    assert fail_rec.document_id.startswith("feedback-unsuccessful-")
+    assert fail_rec.outcome == "unsuccessful"
+    assert ok_rec.document_id != fail_rec.document_id
+
+    assert len(fake.retain_calls) == 2
+    call_ok, call_fail = fake.retain_calls
+    assert call_ok["context"] == "resolution_feedback_successful"
+    assert call_ok["timestamp"] == "2026-12-16T16:30:00Z"
+    assert "Resolution Outcome: SUCCESSFUL" in call_ok["content"]
+    assert "Original Incident Error: Redis OOM command not allowed" in call_ok["content"]
+    assert "Attempted Solution:" in call_ok["content"]
+    assert "Supporting Context: mode=Memory ON; recalled_refs=INC-002" in call_ok["content"]
+    assert call_ok["metadata"]["outcome"] == "successful"
+    assert call_ok["metadata"]["outcome_timestamp"] == "2026-12-16T16:30:00Z"
+
+    assert call_fail["context"] == "resolution_feedback_unsuccessful"
+    assert "Resolution Outcome: UNSUCCESSFUL" in call_fail["content"]
+    assert call_fail["metadata"]["outcome"] == "unsuccessful"
+
+
+def test_save_resolution_feedback_duplicate_protection_and_validation():
+    fake = FakeHindsightClient()
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+
+    store.save_resolution_feedback(
+        incident_id="INC-2001",
+        error="CrashLoopBackOff",
+        root_cause="Missing env var",
+        suggested_fix="1. Set DATABASE_URL secret",
+        outcome="successful",
+    )
+    with pytest.raises(DuplicateFeedbackError, match="already been submitted"):
+        store.save_resolution_feedback(
+            incident_id="INC-2001",
+            error="CrashLoopBackOff",
+            root_cause="Missing env var",
+            suggested_fix="1. Set DATABASE_URL secret",
+            outcome="successful",
+        )
+    # Duplicate did not trigger a second retain call
+    assert len(fake.retain_calls) == 1
+
+    with pytest.raises(HindsightStoreError, match="incident ID is missing"):
+        store.save_resolution_feedback("", "err", "cause", "fix", "successful")
+
+    with pytest.raises(HindsightStoreError, match="Invalid resolution outcome"):
+        store.save_resolution_feedback("INC-1", "err", "cause", "fix", "maybe")
+
+
+def test_save_resolution_feedback_allows_retry_after_api_failure():
+    fake = FakeHindsightClient()
+    fake.raise_on_retain = aiohttp.ClientConnectionError("network down")
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+
+    with pytest.raises(HindsightStoreError, match="Could not reach Hindsight"):
+        store.save_resolution_feedback("INC-3", "err", "cause", "fix", "unsuccessful")
+
+    # After error clears, retrying the same feedback succeeds
+    fake.raise_on_retain = None
+    rec = store.save_resolution_feedback("INC-3", "err", "cause", "fix", "unsuccessful")
+    assert rec.outcome == "unsuccessful"
+    assert len(fake.retain_calls) == 1
+
+
+def test_recall_preserves_distinct_outcomes_and_backward_compatibility():
+    fake = FakeHindsightClient()
+    fake.next_recall_response = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="m-old",
+                text="Legacy sample incident INC-002.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-002",
+                metadata={"incident_id": "INC-002", "fix": "Add TTL"},
+                scores=SimpleNamespace(semantic=0.80, keyword=5.0, final=0.95),
+            ),
+            SimpleNamespace(
+                id="m-fail",
+                text="Unsuccessful attempt on INC-1001 did not fix Redis OOM.",
+                type="experience",
+                context="resolution_feedback_unsuccessful",
+                document_id="feedback-unsuccessful-111",
+                metadata={
+                    "incident_id": "INC-1001",
+                    "outcome": "unsuccessful",
+                    "outcome_timestamp": "2026-12-16T15:00:00Z",
+                    "attempted_solution": "Restart redis only",
+                    "source": "resolution_feedback",
+                },
+                scores=SimpleNamespace(semantic=0.84, keyword=8.0, final=0.97),
+            ),
+            SimpleNamespace(
+                id="m-ok",
+                text="Successful fix on INC-1001 set allkeys-lru.",
+                type="experience",
+                context="resolution_feedback_successful",
+                document_id="feedback-successful-222",
+                metadata={
+                    "incident_id": "INC-1001",
+                    "outcome": "successful",
+                    "outcome_timestamp": "2026-12-16T15:10:00Z",
+                    "attempted_solution": "Set allkeys-lru and TTL",
+                    "source": "resolution_feedback",
+                },
+                scores=SimpleNamespace(semantic=0.86, keyword=10.0, final=0.99),
+            ),
+        ],
+        chunks={},
+    )
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+    recalled, note = store.recall_similar_incidents("Redis OOM")
+
+    assert note is None
+    # Both feedback documents on the same incident_id stay separate alongside legacy sample
+    assert len(recalled) == 3
+    assert [r.document_id for r in recalled] == [
+        "feedback-successful-222",
+        "feedback-unsuccessful-111",
+        "sample-INC-002",
+    ]
+    assert get_incident_outcome(recalled[0]) == "successful"
+    assert recalled[0].outcome_timestamp == "2026-12-16T15:10:00Z"
+    assert get_incident_outcome(recalled[1]) == "unsuccessful"
+    assert get_incident_outcome(recalled[2]) is None
+    # Backward compatibility: legacy record with no outcome works cleanly
+    assert group_recalled_incidents([RecalledIncident(memory_id="x", text="t", fact_type="world")])[0].outcome is None
+
+
+def test_conflicting_outcomes_for_same_incident_remain_separate_and_detected():
+    raw_items = [
+        RecalledIncident(
+            memory_id="m-ok-1",
+            text="INC-ADD52C6B was successfully resolved.",
+            fact_type="world",
+            context="resolution_feedback_successful",
+            document_id="feedback-successful-c279cae528a4",
+            outcome="successful",
+            outcome_timestamp="2026-12-16T17:17:24Z",
+            metadata={
+                "incident_id": "INC-ADD52C6B",
+                "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                "attempted_solution": "Start redis and bind 127.0.0.1",
+                "outcome": "successful",
+                "outcome_timestamp": "2026-12-16T17:17:24Z",
+            },
+            semantic_score=0.92,
+        ),
+        RecalledIncident(
+            memory_id="m-fail-1",
+            text="Attempted remediation for INC-ADD52C6B was unsuccessful.",
+            fact_type="world",
+            context="resolution_feedback_unsuccessful",
+            document_id="feedback-unsuccessful-928442bf83e9",
+            outcome="unsuccessful",
+            outcome_timestamp="2026-12-16T16:59:40Z",
+            metadata={
+                "incident_id": "INC-ADD52C6B",
+                "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                "attempted_solution": "Start redis and bind 127.0.0.1",
+                "outcome": "unsuccessful",
+                "outcome_timestamp": "2026-12-16T16:59:40Z",
+            },
+            semantic_score=0.90,
+        ),
+        RecalledIncident(
+            memory_id="m-obs-shadow",
+            text="Incident INC-ADD52C6B occurred due to ECONNREFUSED.",
+            fact_type="observation",
+            document_id=None,
+            metadata={},
+            semantic_score=0.89,
+        ),
+    ]
+
+    grouped = group_recalled_incidents(raw_items)
+    assert len(grouped) == 2
+    assert [g.document_id for g in grouped] == [
+        "feedback-successful-c279cae528a4",
+        "feedback-unsuccessful-928442bf83e9",
+    ]
+    assert get_incident_outcome(grouped[0]) == "successful"
+    assert get_incident_outcome(grouped[1]) == "unsuccessful"
+    assert detect_conflicting_incidents(grouped) == {"INC-ADD52C6B"}

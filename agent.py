@@ -11,7 +11,13 @@ import groq
 from dotenv import load_dotenv
 from groq import Groq
 
-from hindsight_store import RecalledIncident, group_recalled_incidents, is_saved_fix_incident
+from hindsight_store import (
+    RecalledIncident,
+    detect_conflicting_incidents,
+    get_incident_outcome,
+    group_recalled_incidents,
+    is_saved_fix_incident,
+)
 
 GROQ_MODEL = "openai/gpt-oss-120b"
 
@@ -26,6 +32,78 @@ _SQL_PREFIX_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _STEP_PREFIX_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s+")
+
+UNKNOWN_FAILURE_REASON_STATEMENT = (
+    "The recorded feedback confirms that this attempt failed, "
+    "but the exact reason for failure is unknown."
+)
+CONFLICTING_OUTCOME_STATEMENT = (
+    "Conflicting historical outcomes exist for this incident (both successful and "
+    "unsuccessful attempts were recorded); therefore, this solution cannot be claimed "
+    "as verified as successful."
+)
+UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT = (
+    "A historical observation describes this remediation as resolving the incident, "
+    "but its outcome has not been independently verified."
+)
+OBSERVATION_CONFLICT_STATEMENT = (
+    "This unconfirmed observation does not resolve the conflict between the recorded "
+    "successful and unsuccessful feedback."
+)
+
+_OBSERVATION_RESOLUTION_RE = re.compile(
+    r"\b(?:"
+    r"successfully\s+resolved"
+    r"|was\s+resolved"
+    r"|eventually\s+resolved"
+    r"|resolved\s+the\s+(?:incident|issue|error|problem)"
+    r"|fixed\s+the\s+(?:incident|issue|error|problem)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+_OBSERVATION_CONFIRM_CLAIM_RE = re.compile(
+    r"\bobservation\b[^.]*\b(?:confirms?|proves?|shows?|establishes?|verified|resolved)\b",
+    flags=re.IGNORECASE,
+)
+
+_UNVERIFIED_SUCCESS_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"verified\s+(?:as\s+)?successful"
+    r"|confirmed\s+(?:as\s+)?successful"
+    r"|confirmed\s+working"
+    r"|proven\s+(?:steps|solution|fix|remediation|to\s+resolve|to\s+work)"
+    r"|verified\s+(?:solution|fix|steps)"
+    r"|guaranteed\s+to\s+work"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+_RETROSPECTIVE_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"(?:was|were)\s+(?:later|actually)\s+(?:found|discovered|determined|confirmed|identified|shown)"
+    r"|later\s+(?:found|discovered|determined|confirmed)\s+(?:to\s+be|that)"
+    r"|(?:was|were)\s+(?:found|discovered|determined)\s+to\s+be"
+    r"|(?:engineers|team|investigation)\s+(?:later\s+)?(?:found|discovered|determined|confirmed|showed)"
+    r"|turned\s+out\s+to\s+be"
+    r"|(?:was|were)\s+traced\s+(?:back\s+)?to"
+    r"|(?:subsequent|follow[- ]up|previous|prior|past)?\s*test(?:ing|s)?\s+(?:showed|revealed|proved|confirmed)"
+    r"|test\s+results\s+(?:showed|revealed|confirmed)"
+    r"|proved\s+(?:to\s+be|that)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+_UNSUPPORTED_FAILURE_CAUSE_RE = re.compile(
+    r"\b(?:"
+    r"failed\s+(?:because|due\s+to)"
+    r"|did\s+not\s+work\s+(?:because|due\s+to)"
+    r"|reason\s+(?:it|the\s+fix|the\s+attempt)\s+failed\s+was"
+    r"|was\s+responsible\s+for\s+(?:the\s+)?failure"
+    r"|caused\s+(?:the\s+)?(?:attempt|fix|solution)\s+to\s+fail"
+    r")\b",
+    flags=re.IGNORECASE,
+)
 
 
 class GroqAgentError(Exception):
@@ -43,35 +121,140 @@ class IncidentSuggestion:
     used_memory: bool
     recalled_count: int
     model: str = GROQ_MODEL
+    historical_facts: str = ""
+    unconfirmed_observations: str = ""
+    ai_hypotheses: str = ""
+    unknown_information: str = ""
+
+
+def is_unconfirmed_observation(mem: RecalledIncident) -> bool:
+    """Return True for consolidated Hindsight observations without a confirmed outcome."""
+    if get_incident_outcome(mem) is not None:
+        return False
+    return mem.fact_type == "observation" or (not mem.document_id and not mem.metadata)
+
+
+def format_unconfirmed_observation_text(text: str, has_conflict: bool = False) -> str:
+    """Reframe resolution-claiming unconfirmed observations so they are never presented as verified."""
+    clean = (text or "").strip()
+    if _OBSERVATION_RESOLUTION_RE.search(clean):
+        reframed = UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT
+    else:
+        reframed = clean or "Unconfirmed Hindsight observation (outcome not independently verified)."
+    if has_conflict and OBSERVATION_CONFLICT_STATEMENT not in reframed:
+        reframed = f"{reframed} {OBSERVATION_CONFLICT_STATEMENT}"
+    return reframed
+
+
+def _has_stored_failure_reason(mem: RecalledIncident) -> bool:
+    return bool(mem.metadata.get("failure_reason", "").strip())
 
 
 def format_recalled_context(memories: list[RecalledIncident]) -> str:
-    """Format grouped Hindsight recall results into clean, non-repetitive prompt context."""
+    """Format grouped Hindsight recall results with strict separation of records and observations."""
     grouped = group_recalled_incidents(memories)
     if not grouped:
         return "No similar past incidents were found in Hindsight memory."
 
-    lines: list[str] = []
+    conflicting_ids = detect_conflicting_incidents(grouped)
+    has_conflict = bool(conflicting_ids)
+    record_lines: list[str] = []
+    observation_lines: list[str] = []
+
+    if has_conflict:
+        record_lines.append(
+            f"[CONFLICTING OUTCOMES DETECTED FOR {', '.join(sorted(conflicting_ids))}] "
+            "Both successful and unsuccessful records exist in Hindsight. "
+            "Do NOT claim any solution is verified as successful or proven, and pay close attention to recorded_at timestamps."
+        )
+
     for idx, mem in enumerate(grouped, start=1):
         incident_id = mem.metadata.get("incident_id") or mem.document_id or f"memory-{idx}"
-        kind = "SAVED FIX" if is_saved_fix_incident(mem) else "PAST INCIDENT"
-        header = f"[{idx}] [{kind}] (ref={incident_id})"
+        outcome = get_incident_outcome(mem)
+        ts = mem.outcome_timestamp or mem.metadata.get("outcome_timestamp")
+        ts_suffix = f", recorded_at={ts}" if ts else ""
+        in_conflict = incident_id in conflicting_ids
 
+        if is_unconfirmed_observation(mem):
+            raw_facts = mem.matched_facts or (mem.text,)
+            reframed_facts = [
+                format_unconfirmed_observation_text(f, has_conflict=has_conflict)
+                for f in raw_facts
+                if f.strip()
+            ]
+            obs_body = " | ".join(reframed_facts) if reframed_facts else UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT
+            observation_lines.append(
+                f"[{idx}] [UNCONFIRMED OBSERVATION - NOT INDEPENDENTLY VERIFIED] (ref={incident_id})\n"
+                f"Observation Note: {obs_body}"
+            )
+            continue
+
+        if outcome == "successful":
+            kind = "HISTORICAL OUTCOME: SUCCESSFUL"
+            fix_label = (
+                "Previously Successful Attempt (CONFLICTING OUTCOMES EXIST - NOT VERIFIED)"
+                if in_conflict
+                else "Previously Successful Solution"
+            )
+            cause_label = "Stored Root Cause"
+        elif outcome == "unsuccessful":
+            kind = "HISTORICAL OUTCOME: UNSUCCESSFUL - FAILED TO RESOLVE"
+            fix_label = "Failed Attempted Solution (DO NOT BLINDLY REPEAT)"
+            cause_label = "Recorded Candidate Root Cause (unverified)"
+        elif is_saved_fix_incident(mem):
+            kind = "USER-SAVED FIX"
+            fix_label = "Recorded Fix"
+            cause_label = "Stored Root Cause"
+        else:
+            kind = "PAST INCIDENT"
+            fix_label = "Recorded Fix"
+            cause_label = "Stored Root Cause"
+
+        conflict_tag = " [CONFLICTING OUTCOME RECORDED]" if in_conflict else ""
+        header = f"[{idx}] [{kind}]{conflict_tag} (ref={incident_id}{ts_suffix})"
         parts = [header]
-        if mem.metadata.get("error"):
-            parts.append(f"Error: {mem.metadata['error']}")
-        if mem.metadata.get("root_cause"):
-            parts.append(f"Root Cause: {mem.metadata['root_cause']}")
-        if mem.metadata.get("fix"):
-            parts.append(f"Fix: {mem.metadata['fix']}")
-        if not mem.metadata.get("fix"):
+
+        err_val = mem.metadata.get("error", "").strip()
+        cause_val = mem.metadata.get("root_cause", "").strip()
+        fix_val = (
+            mem.metadata.get("attempted_solution")
+            or mem.metadata.get("fix")
+            or ""
+        ).strip()
+        support_val = mem.metadata.get("supporting_context", "").strip()
+        failure_reason = mem.metadata.get("failure_reason", "").strip()
+
+        if err_val:
+            parts.append(f"Original Incident Error: {err_val}")
+        if cause_val:
+            parts.append(f"{cause_label}: {cause_val}")
+        if fix_val:
+            parts.append(f"{fix_label}: {fix_val}")
+        if support_val:
+            parts.append(f"Supporting Context: {support_val}")
+        if outcome == "unsuccessful":
+            if failure_reason:
+                parts.append(f"Stored Failure Reason: {failure_reason}")
+            else:
+                parts.append(f"Stored Failure Reason: UNKNOWN — {UNKNOWN_FAILURE_REASON_STATEMENT}")
+
+        if not fix_val:
             if mem.chunk_text:
                 parts.append(mem.chunk_text.strip())
             else:
                 facts = mem.matched_facts or (mem.text,)
-                parts.append("Facts: " + " | ".join(facts))
-        lines.append("\n".join(parts))
-    return "\n\n".join(lines)
+                parts.append("Stored Facts: " + " | ".join(facts))
+        record_lines.append("\n".join(parts))
+
+    sections: list[str] = []
+    if record_lines:
+        sections.append("=== CONFIRMED FEEDBACK & STORED INCIDENT RECORDS ===\n" + "\n\n".join(record_lines))
+    if observation_lines:
+        sections.append(
+            "=== UNCONFIRMED HINDSIGHT OBSERVATIONS (NOT INDEPENDENTLY VERIFIED) ===\n"
+            + "\n\n".join(observation_lines)
+        )
+    return "\n\n".join(sections)
 
 
 def _strip_json_fences(text: str) -> str:
@@ -282,13 +465,284 @@ def format_suggested_fix(value: Any) -> str:
     return "\n\n".join(rendered_steps)
 
 
+def _collect_stored_corpus(memories: list[RecalledIncident]) -> tuple[str, bool]:
+    chunks: list[str] = []
+    has_failure_reason = False
+    for mem in memories:
+        chunks.extend([mem.text or "", mem.chunk_text or ""])
+        chunks.extend(mem.matched_facts)
+        chunks.extend(mem.metadata.values())
+        if _has_stored_failure_reason(mem):
+            has_failure_reason = True
+    return "\n".join(chunks).lower(), has_failure_reason
+
+
+def _contains_unsupported_claim(sentence: str, corpus_lower: str, has_failure_reason: bool) -> bool:
+    for pattern in (_RETROSPECTIVE_CLAIM_RE,):
+        match = pattern.search(sentence)
+        if match and match.group(0).lower() not in corpus_lower:
+            return True
+    if not has_failure_reason:
+        match = _UNSUPPORTED_FAILURE_CAUSE_RE.search(sentence)
+        if match and match.group(0).lower() not in corpus_lower:
+            return True
+    return False
+
+
+def _strip_unsupported_historical_claims(text: str, memories: list[RecalledIncident]) -> tuple[str, bool]:
+    if not text.strip():
+        return "", False
+    corpus_lower, has_failure_reason = _collect_stored_corpus(memories)
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    kept: list[str] = []
+    removed_any = False
+    for sentence in sentences:
+        s = sentence.strip()
+        if not s:
+            continue
+        if _contains_unsupported_claim(s, corpus_lower, has_failure_reason):
+            removed_any = True
+            continue
+        kept.append(s)
+    return " ".join(kept).strip(), removed_any
+
+
+def _strip_unverified_success_claims(
+    text: str,
+    strip_observation_confirmations: bool = False,
+) -> tuple[str, bool]:
+    if not text.strip():
+        return "", False
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    kept: list[str] = []
+    removed_any = False
+    for sentence in sentences:
+        s = sentence.strip()
+        if not s:
+            continue
+        if _UNVERIFIED_SUCCESS_CLAIM_RE.search(s):
+            removed_any = True
+            continue
+        if strip_observation_confirmations and (
+            _OBSERVATION_CONFIRM_CLAIM_RE.search(s) or _OBSERVATION_RESOLUTION_RE.search(s)
+        ):
+            removed_any = True
+            continue
+        kept.append(s)
+    return " ".join(kept).strip(), removed_any
+
+
+def _build_stored_facts_summary(memories: list[RecalledIncident]) -> tuple[str, str]:
+    """Return separate summaries for (confirmed_and_stored_records, unconfirmed_observations)."""
+    grouped = group_recalled_incidents(memories)
+    if not grouped:
+        return "No historical records were retrieved from Hindsight.", ""
+
+    conflicting_ids = detect_conflicting_incidents(grouped)
+    has_conflict = bool(conflicting_ids)
+    record_lines: list[str] = []
+    observation_lines: list[str] = []
+
+    for mem in grouped:
+        ref = mem.metadata.get("incident_id") or mem.document_id or mem.memory_id
+        if is_unconfirmed_observation(mem):
+            facts = mem.matched_facts or (mem.text,)
+            reframed = [
+                format_unconfirmed_observation_text(f, has_conflict=has_conflict)
+                for f in facts
+                if f.strip()
+            ]
+            obs_text = " ".join(reframed) if reframed else UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT
+            observation_lines.append(f"- `{ref}` [Unconfirmed Observation] — {obs_text}")
+            continue
+
+        outcome = get_incident_outcome(mem)
+        in_conflict = ref in conflicting_ids
+        ts = mem.outcome_timestamp or mem.metadata.get("outcome_timestamp")
+        if outcome == "successful":
+            status = (
+                "Successful Attempt (Conflicting Outcomes Exist)"
+                if in_conflict
+                else "Confirmed Successful"
+            )
+        elif outcome == "unsuccessful":
+            status = (
+                "Unsuccessful Attempt (Conflicting Outcomes Exist)"
+                if in_conflict
+                else "Confirmed Unsuccessful"
+            )
+        elif is_saved_fix_incident(mem):
+            status = "User-Saved Fix (outcome unconfirmed)"
+        else:
+            status = "Past Sample Incident (outcome unconfirmed)"
+
+        summary_bits = [f"- `{ref}` [{status}]"]
+        if ts:
+            summary_bits.append(f"Recorded at: {ts}")
+        err_val = mem.metadata.get("error", "").strip()
+        fix_val = (
+            mem.metadata.get("attempted_solution")
+            or mem.metadata.get("fix")
+            or ""
+        ).strip()
+        if err_val:
+            summary_bits.append(f"Error: {err_val}")
+        if fix_val:
+            summary_bits.append(f"Recorded solution: {fix_val}")
+        elif mem.text.strip():
+            summary_bits.append(f"Fact: {mem.text.strip()}")
+
+        if outcome == "unsuccessful" and not _has_stored_failure_reason(mem):
+            summary_bits.append(UNKNOWN_FAILURE_REASON_STATEMENT)
+        record_lines.append(" — ".join(summary_bits))
+
+    if conflicting_ids:
+        record_lines.append(f"- Conflict Notice: {CONFLICTING_OUTCOME_STATEMENT}")
+
+    records_text = (
+        "\n".join(record_lines)
+        if record_lines
+        else "No confirmed feedback or stored incident documents were retrieved."
+    )
+    observations_text = "\n".join(observation_lines)
+    return records_text, observations_text
+
+
+def _enforce_grounding(
+    suggestion: IncidentSuggestion,
+    memories: list[RecalledIncident],
+) -> IncidentSuggestion:
+    """Verify historical claims against retrieved Hindsight records and fill unknown gaps."""
+    if not suggestion.used_memory or not memories:
+        historical_facts = (
+            "No historical Hindsight records were used "
+            "(Memory OFF or no matching records retrieved)."
+        )
+        ai_hypotheses = suggestion.ai_hypotheses or (
+            f"Hypothesized root cause: {suggestion.root_cause}"
+            if suggestion.root_cause
+            else ""
+        )
+        unknown_info = (
+            suggestion.unknown_information
+            or "No historical outcome records were retrieved to verify this suggestion."
+        )
+        clean_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, [])
+        return IncidentSuggestion(
+            root_cause=clean_root or suggestion.root_cause,
+            suggested_fix=suggestion.suggested_fix,
+            notes=suggestion.notes,
+            raw_text=suggestion.raw_text,
+            used_memory=suggestion.used_memory,
+            recalled_count=suggestion.recalled_count,
+            model=suggestion.model,
+            historical_facts=historical_facts,
+            ai_hypotheses=ai_hypotheses,
+            unknown_information=unknown_info,
+        )
+
+    grouped = group_recalled_incidents(memories)
+    conflicting_ids = detect_conflicting_incidents(grouped)
+    has_conflict = bool(conflicting_ids)
+    has_observations = any(is_unconfirmed_observation(m) for m in grouped)
+    has_unsuccessful_unknown = any(
+        get_incident_outcome(m) == "unsuccessful" and not _has_stored_failure_reason(m)
+        for m in grouped
+    )
+
+    # Keep confirmed feedback/stored records strictly separated from unconfirmed observations
+    historical_facts, unconfirmed_observations = _build_stored_facts_summary(grouped)
+
+    cleaned_notes, notes_had_unsupported = _strip_unsupported_historical_claims(
+        suggestion.notes, grouped
+    )
+    if has_conflict or has_observations:
+        cleaned_notes, removed_claim = _strip_unverified_success_claims(
+            cleaned_notes,
+            strip_observation_confirmations=has_observations,
+        )
+        notes_had_unsupported = notes_had_unsupported or removed_claim
+    if notes_had_unsupported and not cleaned_notes:
+        cleaned_notes = "Historical evidence summarized strictly from retrieved Hindsight records."
+    if has_conflict and CONFLICTING_OUTCOME_STATEMENT not in cleaned_notes:
+        cleaned_notes = (
+            f"{cleaned_notes}\n\n{CONFLICTING_OUTCOME_STATEMENT}".strip()
+            if cleaned_notes
+            else CONFLICTING_OUTCOME_STATEMENT
+        )
+    if has_conflict and has_observations and OBSERVATION_CONFLICT_STATEMENT not in cleaned_notes:
+        cleaned_notes = f"{cleaned_notes}\n\n{OBSERVATION_CONFLICT_STATEMENT}".strip()
+    if has_unsuccessful_unknown and UNKNOWN_FAILURE_REASON_STATEMENT not in cleaned_notes:
+        cleaned_notes = (
+            f"{cleaned_notes}\n\n{UNKNOWN_FAILURE_REASON_STATEMENT}".strip()
+            if cleaned_notes
+            else UNKNOWN_FAILURE_REASON_STATEMENT
+        )
+
+    cleaned_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, grouped)
+    if has_conflict or has_observations:
+        cleaned_root, _ = _strip_unverified_success_claims(
+            cleaned_root,
+            strip_observation_confirmations=has_observations,
+        )
+    root_cause = cleaned_root or suggestion.root_cause
+
+    cleaned_hypotheses, _ = _strip_unsupported_historical_claims(
+        suggestion.ai_hypotheses, grouped
+    )
+    if has_conflict or has_observations:
+        cleaned_hypotheses, _ = _strip_unverified_success_claims(
+            cleaned_hypotheses,
+            strip_observation_confirmations=has_observations,
+        )
+    ai_hypotheses = cleaned_hypotheses or f"Hypothesized root cause: {root_cause}"
+
+    unknown_info = suggestion.unknown_information.strip()
+    if has_conflict and has_observations and OBSERVATION_CONFLICT_STATEMENT not in unknown_info:
+        unknown_info = (
+            f"{OBSERVATION_CONFLICT_STATEMENT}\n{unknown_info}".strip()
+            if unknown_info
+            else OBSERVATION_CONFLICT_STATEMENT
+        )
+    if has_conflict and CONFLICTING_OUTCOME_STATEMENT not in unknown_info:
+        unknown_info = (
+            f"{CONFLICTING_OUTCOME_STATEMENT}\n{unknown_info}".strip()
+            if unknown_info
+            else CONFLICTING_OUTCOME_STATEMENT
+        )
+    if has_unsuccessful_unknown and UNKNOWN_FAILURE_REASON_STATEMENT not in unknown_info:
+        unknown_info = (
+            f"{UNKNOWN_FAILURE_REASON_STATEMENT}\n{unknown_info}".strip()
+            if unknown_info
+            else UNKNOWN_FAILURE_REASON_STATEMENT
+        )
+    elif not unknown_info:
+        unknown_info = "Whether any suggested remediation will resolve this specific incident remains unverified until tested."
+
+    return IncidentSuggestion(
+        root_cause=root_cause,
+        suggested_fix=suggestion.suggested_fix,
+        notes=cleaned_notes,
+        raw_text=suggestion.raw_text,
+        used_memory=suggestion.used_memory,
+        recalled_count=suggestion.recalled_count,
+        model=suggestion.model,
+        historical_facts=historical_facts,
+        unconfirmed_observations=unconfirmed_observations,
+        ai_hypotheses=ai_hypotheses,
+        unknown_information=unknown_info,
+    )
+
+
 def _parse_suggestion_payload(
     raw_text: str,
     used_memory: bool,
     recalled_count: int,
     model: str,
+    recalled_memories: list[RecalledIncident] | None = None,
 ) -> IncidentSuggestion:
     cleaned = _strip_json_fences(raw_text)
+    memories = list(recalled_memories or []) if used_memory else []
     try:
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
@@ -298,8 +752,11 @@ def _parse_suggestion_payload(
                 raw_fix = parsed.get("fix")
             suggested_fix = format_suggested_fix(raw_fix)
             notes = _coerce_text(parsed.get("notes") or parsed.get("reference") or "")
+            historical_facts = _coerce_text(parsed.get("historical_facts", ""))
+            ai_hypotheses = _coerce_text(parsed.get("ai_hypotheses", ""))
+            unknown_info = _coerce_text(parsed.get("unknown_information", ""))
             if root_cause or suggested_fix:
-                return IncidentSuggestion(
+                base = IncidentSuggestion(
                     root_cause=root_cause or "See suggested fix details.",
                     suggested_fix=suggested_fix or format_suggested_fix(raw_text),
                     notes=notes,
@@ -307,11 +764,15 @@ def _parse_suggestion_payload(
                     used_memory=used_memory,
                     recalled_count=recalled_count,
                     model=model,
+                    historical_facts=historical_facts,
+                    ai_hypotheses=ai_hypotheses,
+                    unknown_information=unknown_info,
                 )
+                return _enforce_grounding(base, memories)
     except json.JSONDecodeError:
         pass
 
-    return IncidentSuggestion(
+    base = IncidentSuggestion(
         root_cause="Could not isolate structured root cause; see full response below.",
         suggested_fix=format_suggested_fix(raw_text),
         notes="",
@@ -320,6 +781,7 @@ def _parse_suggestion_payload(
         recalled_count=recalled_count,
         model=model,
     )
+    return _enforce_grounding(base, memories)
 
 
 def _translate_groq_error(exc: Exception) -> GroqAgentError:
@@ -372,26 +834,59 @@ class IncidentResponseAgent:
         system_prompt = (
             "You are a senior SRE / Incident Response engineer. "
             "Diagnose production errors concisely and accurately.\n"
-            "Respond ONLY with a valid JSON object using exactly these keys:\n"
-            '  "root_cause": concise string explaining the likely root cause,\n'
+            "STRICT EVIDENCE & GROUNDING RULES:\n"
+            "1. Never invent historical root causes, later discoveries, test results, or "
+            "remediation outcomes that are not explicitly present in the retrieved Hindsight historical evidence.\n"
+            "2. Ground every historical statement strictly in the retrieved Hindsight records.\n"
+            "3. Clearly distinguish and separate: (a) confirmed feedback records, "
+            "(b) unconfirmed Hindsight observations, (c) AI-generated hypotheses, "
+            "and (d) unknown information.\n"
+            "4. NEVER present an unconfirmed observation as an established or verified successful resolution. "
+            "If an unconfirmed observation describes a remediation as resolving an incident, state that its "
+            "outcome has not been independently verified — and when conflicting feedback exists, explicitly "
+            "state that the unconfirmed observation does not resolve the conflict.\n"
+            "5. If the actual reason an unsuccessful solution failed is not explicitly stored in the "
+            "retrieved evidence, explicitly state: "
+            f'"{UNKNOWN_FAILURE_REASON_STATEMENT}"\n'
+            "6. Never claim a specific troubleshooting step caused failure unless stored evidence confirms it.\n"
+            "7. Never claim a solution is guaranteed to work.\n"
+            "Respond ONLY with a valid JSON object using these keys:\n"
+            '  "historical_facts": strictly summarize ONLY explicitly stored facts from retrieved Hindsight records (or state none retrieved),\n'
+            '  "ai_hypotheses": your AI-generated hypotheses for the current error (clearly framed as hypotheses),\n'
+            '  "unknown_information": details missing/unknown from the records (including the exact unknown-failure statement above if applicable),\n'
+            '  "root_cause": concise AI-hypothesized root cause for the current error,\n'
             '  "suggested_fix": Markdown string formatted as a numbered list (1., 2., 3.) '
             "with CLI commands, SQL, or config snippets inside fenced markdown code blocks "
             "(```bash ... ```),\n"
-            '  "notes": brief string citing matching past incident IDs if used, or caveats.'
+            '  "notes": brief grounded summary citing matching incident IDs and outcomes without inventing details.'
         )
 
         if use_memory:
             memory_block = format_recalled_context(recalled_memories)
             user_prompt = (
                 f"New Incident Error:\n{error_text.strip()}\n\n"
-                f"Recalled Past Incidents from Hindsight Memory:\n{memory_block}\n\n"
-                "Use relevant past incidents to guide your diagnosis and remediation, "
-                "noting which incident IDs matched when applicable."
+                f"Recalled Past Incidents & Outcomes from Hindsight Memory:\n{memory_block}\n\n"
+                "Guidance:\n"
+                "- Use previously SUCCESSFUL solutions as supporting context when the error and "
+                "conditions match, and explain why they may or may not apply here.\n"
+                "- Inspect any UNSUCCESSFUL attempted solutions carefully: do NOT blindly recommend "
+                "a previously unsuccessful solution. If the exact failure reason is not stored, "
+                f'explicitly state "{UNKNOWN_FAILURE_REASON_STATEMENT}" and do not invent a failure cause.\n'
+                "- If conflicting outcomes (both successful and unsuccessful) exist for the same "
+                "incident, NEVER claim the solution is verified as successful or proven; accurately "
+                "note the timestamps (`recorded_at`) of each outcome and explain what remains unverified.\n"
+                "- Treat UNCONFIRMED HINDSIGHT OBSERVATIONS as unverified notes only: never say an "
+                "observation confirms or proves resolution. When conflicting feedback exists, explicitly "
+                "state that unconfirmed observations do not resolve the conflict.\n"
+                "- Clearly separate confirmed feedback records, unconfirmed observations, "
+                "AI-generated hypotheses, and unknown information, and never claim any fix is guaranteed to work."
             )
         else:
             user_prompt = (
                 f"New Incident Error:\n{error_text.strip()}\n\n"
-                "Memory is disabled for this run. Diagnose the error and suggest a concrete fix."
+                "Memory is disabled for this run. Diagnose the error as an AI hypothesis, "
+                "suggest concrete remediation steps, clearly state what is unknown, "
+                "and avoid claiming the solution is guaranteed to work."
             )
 
         return [
@@ -447,4 +942,5 @@ class IncidentResponseAgent:
             used_memory=use_memory,
             recalled_count=len(memories),
             model=self.model,
+            recalled_memories=memories,
         )

@@ -2,19 +2,34 @@ from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
-from agent import GroqAgentError, IncidentSuggestion
-from hindsight_store import HindsightStoreError, RecalledIncident
+from agent import (
+    CONFLICTING_OUTCOME_STATEMENT,
+    OBSERVATION_CONFLICT_STATEMENT,
+    UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT,
+    UNKNOWN_FAILURE_REASON_STATEMENT,
+    GroqAgentError,
+    IncidentSuggestion,
+)
+from hindsight_store import (
+    DuplicateFeedbackError,
+    FeedbackRecord,
+    HindsightStoreError,
+    RecalledIncident,
+)
 
 
 class StubMemoryStore:
-    def __init__(self, fail_load=False, fail_recall=False, fail_save=False):
+    def __init__(self, fail_load=False, fail_recall=False, fail_save=False, fail_feedback=False):
         self.bank_id = "test-bank"
         self.fail_load = fail_load
         self.fail_recall = fail_recall
         self.fail_save = fail_save
+        self.fail_feedback = fail_feedback
         self.loaded_paths = []
         self.recall_queries = []
         self.saved = []
+        self.feedback_calls = []
+        self._seen_feedback = set()
 
     def load_incidents_from_json(self, json_path, batch_size=10):
         if self.fail_load:
@@ -71,6 +86,39 @@ class StubMemoryStore:
             raise HindsightStoreError("Hindsight service returned a server error while saving resolved incident.")
         self.saved.append((error, root_cause, fix))
         return "resolved-abc123"
+
+    def save_resolution_feedback(
+        self,
+        incident_id,
+        error,
+        root_cause,
+        suggested_fix,
+        outcome,
+        supporting_context="",
+        timestamp=None,
+    ):
+        if self.fail_feedback:
+            raise HindsightStoreError("Hindsight error while saving resolution feedback.")
+        key = (incident_id, error, suggested_fix)
+        if key in self._seen_feedback:
+            raise DuplicateFeedbackError("Resolution feedback has already been submitted.")
+        self._seen_feedback.add(key)
+        self.feedback_calls.append(
+            {
+                "incident_id": incident_id,
+                "error": error,
+                "root_cause": root_cause,
+                "suggested_fix": suggested_fix,
+                "outcome": outcome,
+                "supporting_context": supporting_context,
+            }
+        )
+        return FeedbackRecord(
+            document_id=f"feedback-{outcome}-test123",
+            incident_id=incident_id,
+            outcome=outcome,
+            timestamp=timestamp or "2026-12-16T16:30:00Z",
+        )
 
 
 class StubAgent:
@@ -157,6 +205,257 @@ def test_load_samples_and_compare_memory_on_off_and_save_fix():
         ("Redis OOM command not allowed", "Confirmed: session keys missing TTL", "Add ex=3600 to redis SET")
     ]
     assert any("resolved-abc123" in s.value for s in at.success)
+
+    # 5. Mark Memory ON suggestion as Successful & verify duplicate protection
+    at.button(key="feedback_success_on").click().run()
+    assert len(store.feedback_calls) == 1
+    assert store.feedback_calls[0]["outcome"] == "successful"
+    assert store.feedback_calls[0]["error"] == "Redis OOM command not allowed"
+    assert store.feedback_calls[0]["incident_id"].startswith("INC-")
+    assert any("Feedback saved:" in s.value and "Successful" in s.value for s in at.success)
+    assert at.button(key="feedback_success_on").disabled is True
+    assert at.button(key="feedback_fail_on").disabled is True
+
+    # 6. Mark Memory OFF suggestion as Unsuccessful
+    at.button(key="feedback_fail_off").click().run()
+    assert len(store.feedback_calls) == 2
+    assert store.feedback_calls[1]["outcome"] == "unsuccessful"
+    assert any("Feedback saved:" in s.value and "Unsuccessful" in s.value for s in at.success)
+    assert at.button(key="feedback_fail_off").disabled is True
+
+
+def test_recalled_outcomes_display_and_feedback_error_handling():
+    class OutcomeStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-ok",
+                        text="Successful resolution worked.",
+                        fact_type="experience",
+                        context="resolution_feedback_successful",
+                        document_id="feedback-successful-1",
+                        outcome="successful",
+                        outcome_timestamp="2026-12-16T16:00:00Z",
+                        metadata={
+                            "incident_id": "INC-1",
+                            "error": "Timeout",
+                            "root_cause": "Pool exhausted",
+                            "attempted_solution": "Use context manager",
+                            "outcome": "successful",
+                        },
+                        semantic_score=0.90,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-fail",
+                        text="Unsuccessful attempt failed.",
+                        fact_type="experience",
+                        context="resolution_feedback_unsuccessful",
+                        document_id="feedback-unsuccessful-2",
+                        outcome="unsuccessful",
+                        outcome_timestamp="2026-12-16T15:50:00Z",
+                        metadata={
+                            "incident_id": "INC-2",
+                            "error": "Timeout",
+                            "root_cause": "Pool exhausted",
+                            "attempted_solution": "Restart service only",
+                            "outcome": "unsuccessful",
+                        },
+                        semantic_score=0.85,
+                    ),
+                ],
+                None,
+            )
+
+    store = OutcomeStore(fail_feedback=True)
+    agent = StubAgent()
+    at = _new_app(store, agent).run()
+
+    # Feedback buttons should NOT exist before an incident is analyzed
+    assert not any(b.key == "feedback_success_on" for b in at.button)
+
+    at.text_area(key="error_input").set_value("Pool timeout").run()
+    at.button(key="analyze_btn").click().run()
+
+    md_values = [m.value for m in at.markdown]
+    assert any("Previously Successful" in v for v in md_values)
+    assert any("Previously Unsuccessful" in v for v in md_values)
+    assert any("previously failed to resolve" in w.value for w in at.warning)
+
+    # API error on feedback leaves buttons enabled for retry
+    at.button(key="feedback_fail_on").click().run()
+    assert any("saving resolution feedback" in e.value for e in at.error)
+    assert at.button(key="feedback_fail_on").disabled is False
+
+
+def test_ui_renders_explicit_facts_hypotheses_and_unknown_information():
+    class GroundedStubAgent(StubAgent):
+        def suggest_fix(self, error_text, recalled_memories=None, use_memory=True):
+            return IncidentSuggestion(
+                root_cause="Hypothesized missing Redis TTL.",
+                suggested_fix="1. Check Redis policy:\n\n   ```bash\n   redis-cli CONFIG GET maxmemory-policy\n   ```",
+                notes=UNKNOWN_FAILURE_REASON_STATEMENT,
+                raw_text="{}",
+                used_memory=use_memory,
+                recalled_count=len(recalled_memories or []),
+                historical_facts="- `INC-002` [Confirmed Unsuccessful] — Recorded solution: Restart pod",
+                ai_hypotheses="Hypothesis: Eviction policy may still be noeviction.",
+                unknown_information=UNKNOWN_FAILURE_REASON_STATEMENT,
+            )
+
+    store = StubMemoryStore()
+    agent = GroundedStubAgent()
+    at = _new_app(store, agent).run()
+    at.text_area(key="error_input").set_value("Redis OOM").run()
+    at.button(key="analyze_btn").click().run()
+
+    md_values = [m.value for m in at.markdown]
+    assert "**Explicitly Stored Facts**" in md_values
+    assert "**AI-Generated Hypotheses**" in md_values
+    assert "**Unknown Information**" in md_values
+    assert any(UNKNOWN_FAILURE_REASON_STATEMENT in w.value for w in at.warning)
+
+
+def test_conflicting_outcomes_ui_displays_both_indicators_and_conflict_warning():
+    class ConflictingOutcomeStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-ok",
+                        text="Successful attempt on INC-ADD52C6B.",
+                        fact_type="world",
+                        context="resolution_feedback_successful",
+                        document_id="feedback-successful-c279cae528a4",
+                        outcome="successful",
+                        outcome_timestamp="2026-12-16T17:17:24Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis ECONNREFUSED",
+                            "attempted_solution": "systemctl start redis",
+                            "outcome": "successful",
+                        },
+                        semantic_score=0.92,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-fail",
+                        text="Unsuccessful attempt on INC-ADD52C6B.",
+                        fact_type="world",
+                        context="resolution_feedback_unsuccessful",
+                        document_id="feedback-unsuccessful-928442bf83e9",
+                        outcome="unsuccessful",
+                        outcome_timestamp="2026-12-16T16:59:40Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis ECONNREFUSED",
+                            "attempted_solution": "systemctl start redis",
+                            "outcome": "unsuccessful",
+                        },
+                        semantic_score=0.90,
+                    ),
+                ],
+                None,
+            )
+
+    store = ConflictingOutcomeStore()
+    agent = StubAgent()
+    at = _new_app(store, agent).run()
+    at.text_area(key="error_input").set_value("Redis ECONNREFUSED").run()
+    at.button(key="analyze_btn").click().run()
+
+    md_values = [m.value for m in at.markdown]
+    assert any("Successful Attempt (Conflicting Outcomes)" in v for v in md_values)
+    assert any("Unsuccessful Attempt (Conflicting Outcomes)" in v for v in md_values)
+    assert not any("Verified Successful Solution" in v for v in md_values)
+    assert any("Conflicting historical outcomes detected for INC-ADD52C6B" in w.value for w in at.warning)
+
+
+def test_ui_separates_unconfirmed_observations_from_conflicting_feedback():
+    class ObservationConflictStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-ok",
+                        text="INC-ADD52C6B resolved.",
+                        fact_type="world",
+                        context="resolution_feedback_successful",
+                        document_id="feedback-successful-c279cae528a4",
+                        outcome="successful",
+                        outcome_timestamp="2026-12-16T17:17:24Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis ECONNREFUSED",
+                            "attempted_solution": "systemctl start redis",
+                            "outcome": "successful",
+                        },
+                        semantic_score=0.92,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-fail",
+                        text="INC-ADD52C6B failed.",
+                        fact_type="world",
+                        context="resolution_feedback_unsuccessful",
+                        document_id="feedback-unsuccessful-928442bf83e9",
+                        outcome="unsuccessful",
+                        outcome_timestamp="2026-12-16T16:59:40Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis ECONNREFUSED",
+                            "attempted_solution": "systemctl start redis",
+                            "outcome": "unsuccessful",
+                        },
+                        semantic_score=0.90,
+                    ),
+                    RecalledIncident(
+                        memory_id="obs-3",
+                        text="The incident was successfully resolved by verifying service status.",
+                        fact_type="observation",
+                        document_id=None,
+                        metadata={},
+                        semantic_score=0.88,
+                    ),
+                ],
+                None,
+            )
+
+    class SeparatedStubAgent(StubAgent):
+        def suggest_fix(self, error_text, recalled_memories=None, use_memory=True):
+            return IncidentSuggestion(
+                root_cause="Hypothesized stopped Redis service.",
+                suggested_fix="1. Check Redis:\n\n   ```bash\n   systemctl status redis\n   ```",
+                notes=f"{CONFLICTING_OUTCOME_STATEMENT}\n\n{OBSERVATION_CONFLICT_STATEMENT}",
+                raw_text="{}",
+                used_memory=True,
+                recalled_count=len(recalled_memories or []),
+                historical_facts="- `INC-ADD52C6B` [Successful Attempt (Conflicting Outcomes Exist)]",
+                unconfirmed_observations=f"- `obs-3` [Unconfirmed Observation] — {UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT} {OBSERVATION_CONFLICT_STATEMENT}",
+                ai_hypotheses="Hypothesis: Redis service is stopped.",
+                unknown_information=f"{OBSERVATION_CONFLICT_STATEMENT}\n{CONFLICTING_OUTCOME_STATEMENT}",
+            )
+
+    store = ObservationConflictStore()
+    agent = SeparatedStubAgent()
+    at = _new_app(store, agent).run()
+    at.text_area(key="error_input").set_value("Redis ECONNREFUSED").run()
+    at.button(key="analyze_btn").click().run()
+
+    md_values = [m.value for m in at.markdown]
+    info_values = [i.value for i in at.info]
+
+    assert "**Explicitly Stored Facts**" in md_values
+    assert "**Unconfirmed Observations**" in md_values
+    assert "**AI-Generated Hypotheses**" in md_values
+    assert "**Unknown Information**" in md_values
+    assert any("Unconfirmed Observations (Outcome Not Independently Verified)" in v for v in md_values)
+
+    all_rendered = "\n".join(md_values + info_values)
+    assert "The incident was successfully resolved" not in all_rendered
+    assert UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT in all_rendered
+    assert OBSERVATION_CONFLICT_STATEMENT in all_rendered
 
 
 def test_failed_api_calls_display_errors_cleanly():
