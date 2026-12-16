@@ -1,0 +1,122 @@
+[
+  {
+    "id": "INC-001",
+    "error": "sqlalchemy.exc.TimeoutError: QueuePool limit of size 10 overflow 20 reached, connection timed out, timeout 30.00",
+    "root_cause": "Long-running analytics queries inside FastAPI request handlers held SQLAlchemy sessions open without explicit closing on exception, exhausting the PostgreSQL connection pool under burst traffic.",
+    "fix": "Ensure sessions are always closed via a context manager (`with SessionLocal() as db:` or `yield` dependency with `finally: db.close()`), set `pool_pre_ping=True`, `statement_timeout=10000` in Postgres, and move heavy read queries to a read replica or PgBouncer."
+  },
+  {
+    "id": "INC-002",
+    "error": "redis.exceptions.ResponseError: OOM command not allowed when used memory > 'maxmemory'",
+    "root_cause": "Session cache keys were written to Redis without a TTL (`SET` instead of `SETEX`), and the Redis `maxmemory-policy` was set to `noeviction`, causing writes to fail once memory reached the limit.",
+    "fix": "Add explicit TTLs on all cache/session keys (e.g., `ex=3600`), change `maxmemory-policy` to `allkeys-lru` for cache instances, and flush orphaned legacy keys with a pattern scan."
+  },
+  {
+    "id": "INC-003",
+    "error": "Kubernetes Pod terminated with Exit Code 137 (OOMKilled) in container report-worker",
+    "root_cause": "The report-worker container loaded an entire 1.8 GB export dataset into a Pandas DataFrame in memory at once, exceeding the pod's 1Gi memory limit.",
+    "fix": "Stream database rows in chunks (`chunksize=5000`) and write CSV/Parquet incrementally using a temporary file or streaming upload, and raise the container memory limit to `2Gi` after profiling peak RSS."
+  },
+  {
+    "id": "INC-004",
+    "error": "nginx: [error] upstream prematurely closed connection while reading response header from upstream (502 Bad Gateway)",
+    "root_cause": "Gunicorn workers crashed or hit their default 30-second sync timeout while processing slow upstream API requests, closing the socket before Nginx received headers.",
+    "fix": "Increase Gunicorn `--timeout 120` (or switch to async `uvicorn.workers.UvicornWorker`), align `proxy_read_timeout 120s` in Nginx, and enable Keep-Alive timeouts (`keepalive_timeout` > upstream timeout) to prevent idle connection race conditions."
+  },
+  {
+    "id": "INC-005",
+    "error": "ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate has expired (_ssl.c:1006)",
+    "root_cause": "The cert-manager ACME HTTP-01 renewal job failed silently because an Ingress redirect rule blocked `/.well-known/acme-challenge/`, leaving an expired TLS leaf certificate in place.",
+    "fix": "Exempt `/.well-known/acme-challenge/` from HTTPS/auth redirects in the Ingress config, trigger manual renewal (`kubectl delete certificaterequest` / `certbot renew --force-renewal`), and add a Prometheus alert for `certmanager_certificate_expiration_timestamp_seconds < 14d`."
+  },
+  {
+    "id": "INC-006",
+    "error": "botocore.exceptions.ClientError: An error occurred (AccessDenied) when calling the PutObject operation: Access Denied",
+    "root_cause": "The bucket had SSE-KMS default encryption enabled with a customer-managed KMS key, and the ECS task IAM role had `s3:PutObject` permission but lacked `kms:GenerateDataKey` on that KMS key policy.",
+    "fix": "Grant `kms:GenerateDataKey` and `kms:Decrypt` on the target KMS key to the ECS task IAM role (both in the IAM policy and the KMS key resource policy)."
+  },
+  {
+    "id": "INC-007",
+    "error": "kafka.errors.CommitFailedError: Commit cannot be completed since the group has already rebalanced",
+    "root_cause": "Processing a batch of 500 messages took longer than `max.poll.interval.ms` (300s), so the Kafka coordinator evicted the consumer and rebalanced partitions before `commitSync()` ran.",
+    "fix": "Reduce `max_poll_records` from 500 to 50, increase `max_poll_interval_ms` to 600000, or offload slow external I/O to a bounded worker pool while calling `poll()` or `pause()`/`resume()` appropriately."
+  },
+  {
+    "id": "INC-008",
+    "error": "uvicorn health check /healthz timed out under load; RuntimeWarning: coroutine was never awaited / event loop blocked",
+    "root_cause": "An async FastAPI route called synchronous `requests.post()` and `time.sleep()` directly on the main asyncio event loop, stalling all concurrent requests including `/healthz`.",
+    "fix": "Replace synchronous `requests` calls with `httpx.AsyncClient`, replace `time.sleep()` with `await asyncio.sleep()`, and run any unavoidable blocking CPU/IO code via `await asyncio.to_thread(...)`."
+  },
+  {
+    "id": "INC-009",
+    "error": "Access to fetch at 'https://api.acme.internal/v1/orders' from origin 'https://app.acme.internal' has been blocked by CORS policy: Response to preflight request doesn't pass access control check",
+    "root_cause": "Authentication middleware intercepted `OPTIONS` preflight requests before CORS middleware could attach `Access-Control-Allow-Origin` and `Access-Control-Allow-Headers`, returning HTTP 401.",
+    "fix": "Register CORSMiddleware as the outermost middleware so `OPTIONS` preflight requests are handled first, and explicitly allow `Authorization` and `Content-Type` headers without wildcard credentials conflict."
+  },
+  {
+    "id": "INC-010",
+    "error": "socket.gaierror: [Errno -2] Name or service not known (intermittent DNS failures calling billing-service.prod.svc.cluster.local)",
+    "root_cause": "CoreDNS pods were CPU-throttled due to `ndots:5` causing 4 unnecessary search-domain lookups per external hostname, triggering conntrack table drops and UDP DNS timeouts.",
+    "fix": "Add `dnsConfig: options: [{name: ndots, value: \"2\"}]` to high-traffic pod specs, use FQDN trailing dots where appropriate, scale CoreDNS replicas with higher CPU limits, or deploy NodeLocal DNSCache."
+  },
+  {
+    "id": "INC-011",
+    "error": "pymysql.err.OperationalError: (1213, 'Deadlock found when trying to get lock; try restarting transaction')",
+    "root_cause": "Two concurrent order-fulfillment workers updated rows in the `inventory` and `orders` tables in opposite lock acquisition orders inside multi-statement transactions.",
+    "fix": "Enforce a consistent primary-key sort order (`ORDER BY product_id`) before `SELECT ... FOR UPDATE`, keep transactions short, and wrap the transaction in bounded exponential-backoff retry on MySQL error 1213."
+  },
+  {
+    "id": "INC-012",
+    "error": "kombu.exceptions.OperationalError: Server unexpectedly closed connection (RabbitMQ logs: missed heartbeats from client, timeout: 60s)",
+    "root_cause": "A single-threaded Celery worker ran a CPU-bound model inference task for 4 minutes without yielding, preventing Kombu from sending AMQP heartbeat frames within the 60s window.",
+    "fix": "Enable `broker_heartbeat=0` or increase `heartbeat` while setting `worker_prefetch_multiplier=1` and `acks_late=True`, or run long tasks in a separate thread/subprocess so the main Celery event loop maintains heartbeats."
+  },
+  {
+    "id": "INC-013",
+    "error": "jwt.exceptions.ImmatureSignatureError: The token is not yet valid (iat) on service-b auth verification",
+    "root_cause": "NTP clock drift of ~8 seconds on the container host issuing JWTs caused `iat` and `nbf` claims to appear in the future relative to the verifying API servers.",
+    "fix": "Synchronize host clocks using `chrony`/`systemd-timesyncd` across all nodes and pass `leeway=10` to `jwt.decode(..., leeway=10)` to tolerate minor NTP skew."
+  },
+  {
+    "id": "INC-014",
+    "error": "elasticsearch.exceptions.TransportError: TransportError(429, 'circuit_breaking_exception', '[parent] Data too large, data for [<http_request>] would be larger than limit')",
+    "root_cause": "Unbounded aggregation queries with high-cardinality `terms` (`size: 100000`) and deep `from + size` pagination exhausted JVM heap above the 95% parent circuit breaker threshold.",
+    "fix": "Set JVM heap (`-Xms/-Xmx`) to 50% of node RAM (max 31 GB), replace deep pagination with `search_after` + `composite` aggregations, and cap `size` on `terms` aggregations."
+  },
+  {
+    "id": "INC-015",
+    "error": "write /var/lib/docker/overlay2/9f3c.../diff/app.whl: no space left on device during CI build",
+    "root_cause": "Dangling Docker build cache layers, exited containers, and unrotated JSON container logs filled 100% of the `/var/lib/docker` root volume.",
+    "fix": "Run `docker system prune -af --volumes` (and `docker builder prune -af`), configure Docker daemon `log-opts` (`max-size: 50m`, `max-file: 3`), and schedule a weekly cron prune on CI runners."
+  },
+  {
+    "id": "INC-016",
+    "error": "grpc._channel._InactiveRpcError: StatusCode.DEADLINE_EXCEEDED, details = 'Deadline Exceeded' calling PricingService.CalculateQuote",
+    "root_cause": "The API gateway propagated a strict 500ms deadline to `PricingService`, which made N+1 sequential database queries (taking ~750ms) when a cart had over 20 items.",
+    "fix": "Batch the item price lookup into a single `WHERE sku_id = ANY(:ids)` SQL query (reducing latency from ~750ms to <25ms) and cache static SKU tiers in-memory for 60 seconds."
+  },
+  {
+    "id": "INC-017",
+    "error": "ChunkLoadError: Loading chunk 482 failed. (error: https://app.example.com/_next/static/chunks/482-a91b.js -> 404 Not Found)",
+    "root_cause": "A rolling frontend deployment replaced static assets with new content hashes while users still had the previous HTML shell cached, requesting deleted JS chunk filenames.",
+    "fix": "Serve versioned static chunks from immutable object storage/CDN keeping previous build chunks for at least 24 hours, and catch `ChunkLoadError` in an ErrorBoundary to trigger a one-time `window.location.reload()`."
+  },
+  {
+    "id": "INC-018",
+    "error": "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte in customer CSV import",
+    "root_cause": "Enterprise customers exported CSV files from Excel on Windows encoded in `UTF-16 LE` (starting with `0xFF 0xFE` BOM) or `cp1252`, while the ingestion worker opened files strictly with `encoding='utf-8'`.",
+    "fix": "Detect BOM/encoding cleanly (check `utf-8-sig`, `utf-16`, then fallback to `charset-normalizer` / `cp1252`), and return a structured 400 validation error if decoding still fails."
+  },
+  {
+    "id": "INC-019",
+    "error": "stripe.error.SignatureVerificationError: No signatures found matching the expected signature for payload",
+    "root_cause": "The FastAPI webhook endpoint parsed the request with `await request.json()` and re-serialized it with `json.dumps()`, altering whitespace/key order before HMAC verification against `Stripe-Signature`.",
+    "fix": "Pass the exact raw request bytes (`payload = await request.body()`) directly into `stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)` without JSON re-serialization."
+  },
+  {
+    "id": "INC-020",
+    "error": "Error acquiring the state lock: ConditionalCheckFailedException: Lock Info: ID: 4a7f9c12-8b3d-4e1f-902a-1182c4e9a1b0 (Path: prod/vpc/terraform.tfstate)",
+    "root_cause": "A previous CI/CD pipeline job was manually cancelled mid-apply before Terraform could release the DynamoDB state lock.",
+    "fix": "Verify in CI logs and AWS console that no Terraform process is still running, then run `terraform force-unlock 4a7f9c12-8b3d-4e1f-902a-1182c4e9a1b0` and inspect `terraform plan` to ensure clean state."
+  }
+]
