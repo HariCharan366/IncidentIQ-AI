@@ -14,6 +14,7 @@ from hindsight_store import (
     detect_conflicting_incidents,
     get_incident_outcome,
     group_recalled_incidents,
+    is_relevant_recalled_memory,
 )
 
 
@@ -222,23 +223,19 @@ def test_recall_groups_duplicate_incident_facts_and_prioritizes_saved_fixes():
     recalled, note = store.recall_similar_incidents("Redis OOM")
 
     assert note is None
-    # 5 raw facts across 3 unique incidents
-    assert len(recalled) == 3
-    # Relevant saved fix listed first, sample second, irrelevant saved fix stays last
+    # Unrelated low-relevance resolved-tf999 (semantic=0.35, keyword=None) is filtered out
+    assert len(recalled) == 2
     assert [r.document_id for r in recalled] == [
         "resolved-abc123",
         "sample-INC-002",
-        "resolved-tf999",
     ]
     assert recalled[0].is_saved_fix is True
     assert len(recalled[0].matched_facts) == 2
     assert len(recalled[1].matched_facts) == 2
     # Idempotency check
-    from hindsight_store import group_recalled_incidents
     assert [r.document_id for r in group_recalled_incidents(recalled)] == [
         "resolved-abc123",
         "sample-INC-002",
-        "resolved-tf999",
     ]
 
 
@@ -490,3 +487,146 @@ def test_conflicting_outcomes_for_same_incident_remain_separate_and_detected():
     assert get_incident_outcome(grouped[0]) == "successful"
     assert get_incident_outcome(grouped[1]) == "unsuccessful"
     assert detect_conflicting_incidents(grouped) == {"INC-ADD52C6B"}
+
+
+def test_relevance_filtering_drops_unrelated_low_relevance_observations():
+    fake = FakeHindsightClient()
+    fake.next_recall_response = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="obs-unrelated-low",
+                text="The incident was successfully resolved by restarting nginx.",
+                type="observation",
+                document_id=None,
+                metadata={},
+                scores=SimpleNamespace(semantic=0.47, keyword=1.45, final=0.98),
+            ),
+            SimpleNamespace(
+                id="obs-unrelated-mid-no-kw",
+                text="Unrelated ElasticSearch circuit breaker observation.",
+                type="observation",
+                document_id=None,
+                metadata={},
+                scores=SimpleNamespace(semantic=0.65, keyword=None, final=0.95),
+            ),
+            SimpleNamespace(
+                id="sample-low",
+                text="Celery heartbeat timeout incident.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-012",
+                metadata={"incident_id": "INC-012", "fix": "Increase heartbeat"},
+                scores=SimpleNamespace(semantic=0.56, keyword=6.7, final=0.92),
+            ),
+            SimpleNamespace(
+                id="sample-relevant",
+                text="Expired TLS certificate incident.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-005",
+                metadata={"incident_id": "INC-005", "fix": "Renew cert"},
+                scores=SimpleNamespace(semantic=0.86, keyword=19.3, final=1.0),
+            ),
+        ],
+        chunks={},
+    )
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+    recalled, note = store.recall_similar_incidents("SSLCertVerificationError certificate expired")
+
+    assert note is None
+    assert [r.document_id for r in recalled] == ["sample-INC-005"]
+
+
+def test_relevance_filtering_keeps_relevant_observations_without_document_id():
+    obs_high_sem = RecalledIncident(
+        memory_id="obs-high-sem",
+        text="An Ingress redirect rule blocked /.well-known/acme-challenge.",
+        fact_type="observation",
+        document_id=None,
+        metadata={},
+        semantic_score=0.73,
+        keyword_score=None,
+        final_score=0.94,
+    )
+    obs_combined = RecalledIncident(
+        memory_id="obs-combined",
+        text="Redis eviction policy allkeys-lru prevents OOM command failures.",
+        fact_type="observation",
+        document_id=None,
+        metadata={},
+        semantic_score=0.64,
+        keyword_score=3.4,
+        final_score=0.91,
+    )
+    obs_low = RecalledIncident(
+        memory_id="obs-low",
+        text="Completely unrelated observation.",
+        fact_type="observation",
+        document_id=None,
+        metadata={},
+        semantic_score=0.45,
+        keyword_score=None,
+        final_score=0.99,
+    )
+
+    assert is_relevant_recalled_memory(obs_high_sem) is True
+    assert is_relevant_recalled_memory(obs_combined) is True
+    assert is_relevant_recalled_memory(obs_low) is False
+
+    kept = group_recalled_incidents([obs_low, obs_high_sem, obs_combined])
+    assert [r.memory_id for r in kept] == ["obs-high-sem", "obs-combined"]
+
+
+def test_relevance_filtering_preserves_confirmed_feedback_and_conflicting_outcomes():
+    fake = FakeHindsightClient()
+    fake.next_recall_response = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="obs-noise",
+                text="Unrelated low-relevance observation.",
+                type="observation",
+                document_id=None,
+                metadata={},
+                scores=SimpleNamespace(semantic=0.45, keyword=None, final=1.0),
+            ),
+            SimpleNamespace(
+                id="fb-fail",
+                text="Unsuccessful attempt on INC-ADD52C6B.",
+                type="world",
+                context="resolution_feedback_unsuccessful",
+                document_id="feedback-unsuccessful-1",
+                metadata={"incident_id": "INC-ADD52C6B", "outcome": "unsuccessful"},
+                scores=SimpleNamespace(semantic=0.58, keyword=None, final=0.90),
+            ),
+            SimpleNamespace(
+                id="fb-ok",
+                text="Successful attempt on INC-ADD52C6B.",
+                type="world",
+                context="resolution_feedback_successful",
+                document_id="feedback-successful-2",
+                metadata={"incident_id": "INC-ADD52C6B", "outcome": "successful"},
+                scores=SimpleNamespace(semantic=0.60, keyword=None, final=0.88),
+            ),
+            SimpleNamespace(
+                id="sample-match",
+                text="SSL cert expired match.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-005",
+                metadata={"incident_id": "INC-005", "fix": "Renew cert"},
+                scores=SimpleNamespace(semantic=0.87, keyword=19.0, final=0.96),
+            ),
+        ],
+        chunks={},
+    )
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+    recalled, _ = store.recall_similar_incidents("SSL certificate expired")
+
+    # Noise observation dropped; sample match stays #1 ahead of low-score feedback;
+    # both confirmed feedback records are preserved and kept separate.
+    assert [r.document_id for r in recalled] == [
+        "sample-INC-005",
+        "feedback-unsuccessful-1",
+        "feedback-successful-2",
+    ]
+    assert detect_conflicting_incidents(recalled) == {"INC-ADD52C6B"}

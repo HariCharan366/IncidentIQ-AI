@@ -24,6 +24,17 @@ RETAIN_MISSION = (
 )
 VALID_OUTCOMES = frozenset({"successful", "unsuccessful"})
 
+# Calibrated from Hindsight Cloud recall distributions:
+# rank-normalized final_score can reach 1.0 even for unrelated queries,
+# so relevance filtering uses semantic, keyword (BM25), and reranker scores.
+MIN_SEMANTIC_SCORE = 0.72
+COMBINED_SEMANTIC_FLOOR = 0.62
+COMBINED_KEYWORD_FLOOR = 2.8
+STRONG_KEYWORD_FLOOR = 8.0
+STRONG_KEYWORD_SEMANTIC_FLOOR = 0.50
+MIN_RERANKER_SCORE = 0.50
+MIN_RERANKER_SEMANTIC_FLOOR = 0.50
+
 
 class HindsightStoreError(Exception):
     """Raised when Hindsight configuration, network, or API calls fail."""
@@ -62,6 +73,7 @@ class RecalledIncident:
     semantic_score: float | None = None
     keyword_score: float | None = None
     final_score: float | None = None
+    reranker_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -176,22 +188,44 @@ def detect_conflicting_incidents(items: list[RecalledIncident]) -> set[str]:
     return conflicting
 
 
-def _is_relevant_priority_item(
+def _passes_relevance_thresholds(
     semantic_score: float | None,
     keyword_score: float | None,
-    final_score: float | None,
+    reranker_score: float | None = None,
 ) -> bool:
-    if semantic_score is None and keyword_score is None and final_score is None:
+    """Return True when real retrieval scores indicate genuine query relevance."""
+    if semantic_score is None and keyword_score is None and reranker_score is None:
         return True
-    if (keyword_score or 0.0) > 0:
+    if reranker_score is not None and reranker_score >= MIN_RERANKER_SCORE:
+        if semantic_score is None or semantic_score >= MIN_RERANKER_SEMANTIC_FLOOR:
+            return True
+    if semantic_score is not None and semantic_score >= MIN_SEMANTIC_SCORE:
         return True
-    if (semantic_score or 0.0) >= 0.62:
+    if (
+        semantic_score is not None
+        and semantic_score >= COMBINED_SEMANTIC_FLOOR
+        and (keyword_score or 0.0) >= COMBINED_KEYWORD_FLOOR
+    ):
         return True
-    return (final_score or 0.0) >= 0.90
+    if (keyword_score or 0.0) >= STRONG_KEYWORD_FLOOR:
+        if semantic_score is None or semantic_score >= STRONG_KEYWORD_SEMANTIC_FLOOR:
+            return True
+    return False
+
+
+def is_relevant_recalled_memory(item: RecalledIncident) -> bool:
+    """Safely filter low-relevance unconfirmed memories while preserving confirmed feedback."""
+    if get_incident_outcome(item) in VALID_OUTCOMES:
+        return True
+    return _passes_relevance_thresholds(
+        item.semantic_score,
+        item.keyword_score,
+        item.reranker_score,
+    )
 
 
 def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledIncident]:
-    """Deduplicate Hindsight recall facts by incident/attempt and prioritize relevant outcomes."""
+    """Deduplicate Hindsight recall facts by incident/attempt, filter low-relevance noise, and prioritize outcomes."""
     if not items:
         return []
 
@@ -227,6 +261,7 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
                 "semantic": item.semantic_score,
                 "keyword": item.keyword_score,
                 "final": item.final_score,
+                "reranker": item.reranker_score,
             }
         bucket = buckets[key]
         bucket["is_saved_fix"] = bucket["is_saved_fix"] or saved_flag
@@ -264,6 +299,9 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
         if item.final_score is not None:
             cur = bucket["final"]
             bucket["final"] = item.final_score if cur is None else max(cur, item.final_score)
+        if item.reranker_score is not None:
+            cur = bucket["reranker"]
+            bucket["reranker"] = item.reranker_score if cur is None else max(cur, item.reranker_score)
 
     grouped_entries: list[tuple[int, int, RecalledIncident]] = []
     for bucket in buckets.values():
@@ -287,14 +325,20 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
             semantic_score=bucket["semantic"],
             keyword_score=bucket["keyword"],
             final_score=bucket["final"],
+            reranker_score=bucket["reranker"],
         )
-        is_relevant = _is_relevant_priority_item(
-            bucket["semantic"], bucket["keyword"], bucket["final"]
+        if not is_relevant_recalled_memory(merged):
+            continue
+
+        is_relevant = _passes_relevance_thresholds(
+            bucket["semantic"], bucket["keyword"], bucket["reranker"]
         )
         if is_relevant and (outcome_val == "successful" or saved_val):
             priority = 0
         elif is_relevant and outcome_val == "unsuccessful":
             priority = 1
+        elif outcome_val in VALID_OUTCOMES and not is_relevant:
+            priority = 3
         else:
             priority = 2
         grouped_entries.append((priority, bucket["best_rank"], merged))
@@ -579,6 +623,7 @@ class IncidentMemoryStore:
             semantic_score = getattr(scores, "semantic", None) if scores else None
             keyword_score = getattr(scores, "keyword", None) if scores else None
             final_score = getattr(scores, "final", None) if scores else None
+            reranker_score = getattr(scores, "reranker", None) if scores else None
 
             raw_outcome = metadata.get("outcome", "").strip().lower()
             ctx_val = getattr(item, "context", None)
@@ -611,6 +656,7 @@ class IncidentMemoryStore:
                     semantic_score=semantic_score,
                     keyword_score=keyword_score,
                     final_score=final_score,
+                    reranker_score=reranker_score,
                 )
             )
         grouped = group_recalled_incidents(recalled)
