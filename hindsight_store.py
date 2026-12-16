@@ -55,6 +55,22 @@ class IncidentRecord:
 
 
 @dataclass(frozen=True)
+class OutcomeAttempt:
+    """One recorded resolution attempt (feedback, fix, or historical record) inside an incident."""
+
+    document_id: str | None = None
+    outcome: str | None = None
+    timestamp: str | None = None
+    error: str = ""
+    root_cause: str = ""
+    solution: str = ""
+    failure_reason: str = ""
+    supporting_context: str = ""
+    facts: tuple[str, ...] = ()
+    is_saved_fix: bool = False
+
+
+@dataclass(frozen=True)
 class RecalledIncident:
     """A relevant past incident (or grouped set of facts) recalled from Hindsight."""
 
@@ -74,6 +90,7 @@ class RecalledIncident:
     keyword_score: float | None = None
     final_score: float | None = None
     reranker_score: float | None = None
+    outcome_history: tuple[OutcomeAttempt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,7 +110,13 @@ def generate_incident_id(error_text: str) -> str:
 
 
 def get_incident_outcome(item: RecalledIncident) -> str | None:
-    """Extract normalized resolution outcome ('successful' | 'unsuccessful' | None)."""
+    """Extract normalized resolution outcome ('successful' | 'unsuccessful' | None).
+
+    Returns None when conflicting outcomes exist so conflicting incidents are never
+    treated as verified successful or unambiguously unsuccessful.
+    """
+    if has_conflicting_outcomes(item):
+        return None
     raw = (item.outcome or item.metadata.get("outcome") or "").strip().lower()
     if raw in VALID_OUTCOMES:
         return raw
@@ -105,9 +128,52 @@ def get_incident_outcome(item: RecalledIncident) -> str | None:
     return None
 
 
+def get_outcome_attempts(item: RecalledIncident) -> tuple[OutcomeAttempt, ...]:
+    """Return all recorded outcome attempts preserved on a recalled incident."""
+    if item.outcome_history:
+        return item.outcome_history
+    outcome = (item.outcome or item.metadata.get("outcome") or "").strip().lower()
+    if outcome not in VALID_OUTCOMES:
+        ctx = (item.context or "").strip().lower()
+        if ctx == "resolution_feedback_successful":
+            outcome = "successful"
+        elif ctx == "resolution_feedback_unsuccessful":
+            outcome = "unsuccessful"
+        else:
+            outcome = ""
+    if outcome not in VALID_OUTCOMES:
+        return ()
+    return (
+        OutcomeAttempt(
+            document_id=item.document_id,
+            outcome=outcome,
+            timestamp=item.outcome_timestamp or item.metadata.get("outcome_timestamp"),
+            error=item.metadata.get("error", "").strip(),
+            root_cause=item.metadata.get("root_cause", "").strip(),
+            solution=(
+                item.metadata.get("attempted_solution")
+                or item.metadata.get("fix")
+                or ""
+            ).strip(),
+            failure_reason=item.metadata.get("failure_reason", "").strip(),
+            supporting_context=item.metadata.get("supporting_context", "").strip(),
+            facts=item.matched_facts or ((item.text,) if item.text else ()),
+            is_saved_fix=False,
+        ),
+    )
+
+
+def has_conflicting_outcomes(item: RecalledIncident) -> bool:
+    """Return True if an incident carries both successful and unsuccessful attempts."""
+    if (item.outcome or "").strip().lower() == "conflicting":
+        return True
+    outcomes = {a.outcome for a in item.outcome_history if a.outcome in VALID_OUTCOMES}
+    return len(outcomes) > 1
+
+
 def is_saved_fix_incident(item: RecalledIncident) -> bool:
     """Return True if a recalled memory came from a user-saved resolved fix."""
-    if get_incident_outcome(item) is not None:
+    if has_conflicting_outcomes(item) or get_incident_outcome(item) is not None:
         return False
     if item.is_saved_fix:
         return True
@@ -121,14 +187,15 @@ def is_saved_fix_incident(item: RecalledIncident) -> bool:
 
 
 def _incident_group_key(item: RecalledIncident) -> str:
-    # Prefer document_id so distinct documents (e.g., separate feedback attempts
-    # on the same incident_id) never collide or mix outcomes.
-    doc_id = (item.document_id or "").strip()
-    if doc_id:
-        return f"doc:{doc_id}"
+    # Deduplicate by incident_id first so conflicting attempts on the same
+    # incident never appear twice as separate incident cards, while preserving
+    # each attempt in outcome_history.
     inc_id = item.metadata.get("incident_id", "").strip()
     if inc_id:
         return f"inc:{inc_id}"
+    doc_id = (item.document_id or "").strip()
+    if doc_id:
+        return f"doc:{doc_id}"
     chunk = (item.chunk_text or "").strip()
     if chunk:
         return f"chunk:{hashlib.sha256(chunk.encode('utf-8')).hexdigest()[:12]}"
@@ -153,11 +220,29 @@ def detect_conflicting_incidents(items: list[RecalledIncident]) -> set[str]:
     """Return incident IDs with conflicting (both successful and unsuccessful) outcomes."""
     outcomes_by_inc: dict[str, set[str]] = {}
     outcomes_by_err_fix: dict[tuple[str, str], set[str]] = {}
+    conflicting: set[str] = set()
+
     for item in items:
+        inc_id = item.metadata.get("incident_id", "").strip()
+        if has_conflicting_outcomes(item) and inc_id:
+            conflicting.add(inc_id)
+
+        attempts = get_outcome_attempts(item)
+        if attempts:
+            for att in attempts:
+                if att.outcome not in VALID_OUTCOMES:
+                    continue
+                if inc_id:
+                    outcomes_by_inc.setdefault(inc_id, set()).add(att.outcome)
+                err = (att.error or item.metadata.get("error", "")).strip().lower()
+                sol = att.solution.strip().lower()
+                if err and sol:
+                    outcomes_by_err_fix.setdefault((err, sol), set()).add(att.outcome)
+            continue
+
         outcome = get_incident_outcome(item)
         if outcome not in VALID_OUTCOMES:
             continue
-        inc_id = item.metadata.get("incident_id", "").strip()
         if inc_id:
             outcomes_by_inc.setdefault(inc_id, set()).add(outcome)
         err = item.metadata.get("error", "").strip().lower()
@@ -169,9 +254,10 @@ def detect_conflicting_incidents(items: list[RecalledIncident]) -> set[str]:
         if err and sol:
             outcomes_by_err_fix.setdefault((err, sol), set()).add(outcome)
 
-    conflicting: set[str] = {
-        inc_id for inc_id, outs in outcomes_by_inc.items() if len(outs) > 1
-    }
+    for inc_id, outs in outcomes_by_inc.items():
+        if len(outs) > 1:
+            conflicting.add(inc_id)
+
     conflicting_pairs = {
         pair for pair, outs in outcomes_by_err_fix.items() if len(outs) > 1
     }
@@ -234,6 +320,7 @@ _GENERIC_QUERY_TERMS = frozenset(
         "of",
         "on",
         "or",
+        "out",
         "problem",
         "request",
         "requests",
@@ -246,8 +333,13 @@ _GENERIC_QUERY_TERMS = frozenset(
         "that",
         "the",
         "this",
+        "timed",
+        "timeout",
+        "timeouts",
         "to",
         "unable",
+        "user",
+        "users",
         "using",
         "was",
         "were",
@@ -256,6 +348,80 @@ _GENERIC_QUERY_TERMS = frozenset(
         "with",
     }
 )
+
+_CONNECTIVITY_MODE_TERMS = frozenset(
+    {
+        "econnrefused",
+        "refused",
+        "timeout",
+        "timeouts",
+        "timed",
+        "unreachable",
+        "connect",
+        "connecting",
+        "connection",
+        "socket",
+        "port",
+        "handshake",
+        "reset",
+        "6379",
+    }
+)
+_MEMORY_MODE_TERMS = frozenset(
+    {
+        "oom",
+        "outofmemory",
+        "outofmemoryerror",
+        "maxmemory",
+        "heap",
+        "memory",
+        "noeviction",
+        "eviction",
+        "oomkilled",
+        "137",
+    }
+)
+
+
+def _extract_mode_tokens(text: str) -> set[str]:
+    expanded = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", text or "")
+    return set(_TOKEN_RE.findall(expanded.lower()))
+
+
+def _mode_alignment_adjustment(query: str | None, item: RecalledIncident) -> float:
+    """Boost memories whose failure mode matches the query (e.g. connectivity vs OOM)."""
+    if not query:
+        return 0.0
+    q_words = _extract_mode_tokens(query)
+    if not q_words:
+        return 0.0
+    q_conn = bool(q_words & _CONNECTIVITY_MODE_TERMS)
+    q_mem = bool(q_words & _MEMORY_MODE_TERMS)
+    if q_conn == q_mem:
+        return 0.0
+
+    doc_err_and_text = " ".join(
+        [
+            item.metadata.get("error", ""),
+            item.metadata.get("root_cause", ""),
+            item.text or "",
+        ]
+    )
+    d_words = _extract_mode_tokens(doc_err_and_text)
+    d_conn = bool(d_words & _CONNECTIVITY_MODE_TERMS)
+    d_mem = bool(d_words & _MEMORY_MODE_TERMS)
+
+    if q_conn and not q_mem:
+        if d_conn and not d_mem:
+            return 0.06
+        if d_mem and not d_conn:
+            return -0.08
+    elif q_mem and not q_conn:
+        if d_mem and not d_conn:
+            return 0.06
+        if d_conn and not d_mem:
+            return -0.08
+    return 0.0
 
 
 def _extract_specific_tokens(text: str) -> set[str]:
@@ -296,22 +462,31 @@ def _passes_relevance_thresholds(
     semantic_score: float | None,
     keyword_score: float | None,
     reranker_score: float | None = None,
+    final_score: float | None = None,
     *,
     query: str | None = None,
     item: RecalledIncident | None = None,
 ) -> bool:
     """Return True when real retrieval scores (and query alignment) indicate relevance."""
-    if semantic_score is None and keyword_score is None and reranker_score is None:
-        return True
-    if reranker_score is not None and reranker_score >= MIN_RERANKER_SCORE:
-        if semantic_score is None or semantic_score >= MIN_RERANKER_SEMANTIC_FLOOR:
-            return True
-    if semantic_score is not None and semantic_score >= MIN_SEMANTIC_SCORE:
-        return True
-
     overlap: int | None = None
     if query and item is not None:
         overlap = _count_specific_query_overlap(query, item)
+
+    if semantic_score is None and keyword_score is None and reranker_score is None:
+        # Graph/filler hits from Hindsight Cloud carry a final_score without semantic or
+        # keyword scores (e.g. RabbitMQ INC-012 on Redis timeout) and must not bypass filtering.
+        if final_score is not None:
+            return False
+        return True
+    if reranker_score is not None and reranker_score >= MIN_RERANKER_SCORE:
+        if semantic_score is None or semantic_score >= MIN_RERANKER_SEMANTIC_FLOOR:
+            if overlap is not None and reranker_score < 0.76:
+                return overlap >= 1
+            return True
+    if semantic_score is not None and semantic_score >= MIN_SEMANTIC_SCORE:
+        if overlap is not None and semantic_score < 0.76:
+            return overlap >= 1
+        return True
 
     if (
         semantic_score is not None
@@ -340,31 +515,123 @@ def is_relevant_recalled_memory(
         item.semantic_score,
         item.keyword_score,
         item.reranker_score,
+        item.final_score,
         query=query,
         item=item,
     )
 
 
-def _bucket_relevance_score(bucket: dict[str, Any]) -> tuple[bool, float]:
-    """Compute a sortable composite relevance score for a grouped memory bucket."""
+def _bucket_relevance_score(
+    bucket: dict[str, Any],
+    merged: RecalledIncident,
+    query: str | None = None,
+) -> tuple[bool, float]:
+    """Compute a sortable composite relevance score with failure-mode alignment."""
     sem = bucket["semantic"]
     kw = bucket["keyword"]
     rerank = bucket["reranker"]
     final = bucket["final"]
+    align = _mode_alignment_adjustment(query, merged)
     if rerank is not None or sem is not None or kw is not None:
         base = rerank if rerank is not None else (sem or 0.0)
         kw_bonus = 0.015 * min(kw or 0.0, 25.0)
-        return True, round(base + kw_bonus, 3)
+        return True, round(base + kw_bonus + align, 3)
     if final is not None:
-        return True, round(final, 3)
+        return True, round(final + align, 3)
     return False, 0.0
+
+
+def _merge_attempt_into_bucket(
+    bucket: dict[str, Any],
+    item: RecalledIncident,
+) -> None:
+    """Preserve every distinct document/outcome attempt inside an incident bucket."""
+    attempts_map: dict[str, OutcomeAttempt] = bucket["attempts"]
+
+    # First preserve any attempts already present on an already-grouped RecalledIncident
+    if item.outcome_history:
+        for att in item.outcome_history:
+            key = (
+                f"doc:{att.document_id}"
+                if att.document_id
+                else f"out:{att.outcome or 'none'}:{att.timestamp or ''}"
+            )
+            if key not in attempts_map:
+                attempts_map[key] = att
+        return
+
+    raw_outcome = (item.outcome or item.metadata.get("outcome") or "").strip().lower()
+    if raw_outcome not in VALID_OUTCOMES:
+        ctx = (item.context or "").strip().lower()
+        if ctx == "resolution_feedback_successful":
+            raw_outcome = "successful"
+        elif ctx == "resolution_feedback_unsuccessful":
+            raw_outcome = "unsuccessful"
+        else:
+            raw_outcome = ""
+
+    doc_id = (item.document_id or "").strip() or None
+    ts = item.outcome_timestamp or item.metadata.get("outcome_timestamp")
+    if raw_outcome in VALID_OUTCOMES:
+        att_key = (
+            f"doc:{doc_id}:{raw_outcome}"
+            if doc_id
+            else f"out:{raw_outcome}:{ts or item.memory_id}"
+        )
+    elif item.metadata or item.document_id:
+        att_key = f"doc:{doc_id or item.memory_id}"
+    else:
+        return
+
+    fact_list = tuple(
+        f.strip() for f in (item.matched_facts or (item.text,)) if f and f.strip()
+    )
+    existing = attempts_map.get(att_key)
+    if existing is None:
+        attempts_map[att_key] = OutcomeAttempt(
+            document_id=doc_id,
+            outcome=raw_outcome or None,
+            timestamp=ts,
+            error=item.metadata.get("error", "").strip(),
+            root_cause=item.metadata.get("root_cause", "").strip(),
+            solution=(
+                item.metadata.get("attempted_solution")
+                or item.metadata.get("fix")
+                or ""
+            ).strip(),
+            failure_reason=item.metadata.get("failure_reason", "").strip(),
+            supporting_context=item.metadata.get("supporting_context", "").strip(),
+            facts=fact_list,
+            is_saved_fix=is_saved_fix_incident(item),
+        )
+    else:
+        merged_facts = tuple(dict.fromkeys([*existing.facts, *fact_list]))
+        attempts_map[att_key] = OutcomeAttempt(
+            document_id=existing.document_id or doc_id,
+            outcome=existing.outcome or (raw_outcome or None),
+            timestamp=existing.timestamp or ts,
+            error=existing.error or item.metadata.get("error", "").strip(),
+            root_cause=existing.root_cause or item.metadata.get("root_cause", "").strip(),
+            solution=existing.solution
+            or (
+                item.metadata.get("attempted_solution")
+                or item.metadata.get("fix")
+                or ""
+            ).strip(),
+            failure_reason=existing.failure_reason
+            or item.metadata.get("failure_reason", "").strip(),
+            supporting_context=existing.supporting_context
+            or item.metadata.get("supporting_context", "").strip(),
+            facts=merged_facts,
+            is_saved_fix=existing.is_saved_fix or is_saved_fix_incident(item),
+        )
 
 
 def group_recalled_incidents(
     items: list[RecalledIncident],
     query: str | None = None,
 ) -> list[RecalledIncident]:
-    """Deduplicate Hindsight recall facts by incident/attempt, filter low-relevance noise, and rank by relevance."""
+    """Deduplicate Hindsight recall facts by incident_id while preserving conflicting outcomes and relevance order."""
     if not items:
         return []
 
@@ -395,17 +662,22 @@ def group_recalled_incidents(
                 "context": item.context,
                 "document_id": item.document_id,
                 "is_saved_fix": saved_flag,
-                "outcome": outcome,
+                "outcomes": set(),
                 "outcome_timestamp": outcome_ts,
                 "semantic": item.semantic_score,
                 "keyword": item.keyword_score,
                 "final": item.final_score,
                 "reranker": item.reranker_score,
+                "attempts": {},
             }
         bucket = buckets[key]
         bucket["is_saved_fix"] = bucket["is_saved_fix"] or saved_flag
-        if not bucket["outcome"] and outcome:
-            bucket["outcome"] = outcome
+        _merge_attempt_into_bucket(bucket, item)
+        for att in bucket["attempts"].values():
+            if att.outcome in VALID_OUTCOMES:
+                bucket["outcomes"].add(att.outcome)
+        if outcome in VALID_OUTCOMES:
+            bucket["outcomes"].add(outcome)
         if not bucket["outcome_timestamp"] and outcome_ts:
             bucket["outcome_timestamp"] = outcome_ts
         if saved_flag and item.context == "resolved_incident":
@@ -446,8 +718,16 @@ def group_recalled_incidents(
     for bucket in buckets.values():
         first: RecalledIncident = bucket["first"]
         facts = tuple(bucket["facts"]) if bucket["facts"] else (first.text,)
-        outcome_val = bucket["outcome"]
+        outcomes: set[str] = bucket["outcomes"]
+        if len(outcomes) > 1:
+            outcome_val: str | None = "conflicting"
+        elif len(outcomes) == 1:
+            outcome_val = next(iter(outcomes))
+        else:
+            outcome_val = None
+
         saved_val = bucket["is_saved_fix"] and outcome_val is None
+        attempts_tuple = tuple(bucket["attempts"].values())
         merged = RecalledIncident(
             memory_id=first.memory_id,
             text=facts[0],
@@ -465,18 +745,19 @@ def group_recalled_incidents(
             keyword_score=bucket["keyword"],
             final_score=bucket["final"],
             reranker_score=bucket["reranker"],
+            outcome_history=attempts_tuple,
         )
         if not is_relevant_recalled_memory(merged, query=query):
             continue
 
         if outcome_val == "successful" or saved_val:
             tie_priority = 0
-        elif outcome_val == "unsuccessful":
+        elif outcome_val in ("unsuccessful", "conflicting"):
             tie_priority = 1
         else:
             tie_priority = 2
 
-        has_score, rel_score = _bucket_relevance_score(bucket)
+        has_score, rel_score = _bucket_relevance_score(bucket, merged, query=query)
         sort_key = (
             0 if has_score else 1,
             -rel_score,

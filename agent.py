@@ -18,7 +18,9 @@ from hindsight_store import (
     RecalledIncident,
     detect_conflicting_incidents,
     get_incident_outcome,
+    get_outcome_attempts,
     group_recalled_incidents,
+    has_conflicting_outcomes,
     is_saved_fix_incident,
 )
 
@@ -219,9 +221,12 @@ def _has_stored_failure_reason(mem: RecalledIncident) -> bool:
     return bool(mem.metadata.get("failure_reason", "").strip())
 
 
-def format_recalled_context(memories: list[RecalledIncident]) -> str:
+def format_recalled_context(
+    memories: list[RecalledIncident],
+    query: str | None = None,
+) -> str:
     """Format grouped Hindsight recall results with strict separation of records and observations."""
-    grouped = group_recalled_incidents(memories)
+    grouped = group_recalled_incidents(memories, query=query)
     if not grouped:
         return "No similar past incidents were found in Hindsight memory."
 
@@ -243,7 +248,8 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
         outcome = get_incident_outcome(mem)
         ts = mem.outcome_timestamp or mem.metadata.get("outcome_timestamp")
         ts_suffix = f", recorded_at={ts}" if ts else ""
-        in_conflict = incident_id in conflicting_ids
+        attempts = get_outcome_attempts(mem)
+        in_conflict = has_conflicting_outcomes(mem) or (incident_id in conflicting_ids)
 
         if is_unconfirmed_observation(mem):
             raw_facts = mem.matched_facts or (mem.text,)
@@ -257,6 +263,41 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
                 f"[{idx}] [UNCONFIRMED OBSERVATION - NOT INDEPENDENTLY VERIFIED] (ref={incident_id})\n"
                 f"Observation Note: {obs_body}"
             )
+            continue
+
+        if in_conflict and len(attempts) > 1:
+            has_confirmed_feedback = True
+            header = f"[{idx}] [CONFLICTING OUTCOMES RECORDED — NOT VERIFIED] (ref={incident_id})"
+            parts = [header]
+            for att_idx, att in enumerate(attempts, start=1):
+                att_ts = f", recorded_at={att.timestamp}" if att.timestamp else ""
+                if att.outcome == "successful":
+                    att_kind = f"Attempt {att_idx} [HISTORICAL OUTCOME: SUCCESSFUL (NOT VERIFIED — CONFLICTING)]"
+                    sol_label = "Attempted Solution (Not Verified)"
+                elif att.outcome == "unsuccessful":
+                    att_kind = f"Attempt {att_idx} [HISTORICAL OUTCOME: UNSUCCESSFUL - FAILED TO RESOLVE]"
+                    sol_label = "Failed Attempted Solution (DO NOT BLINDLY REPEAT)"
+                else:
+                    att_kind = f"Attempt {att_idx} [OUTCOME UNCONFIRMED]"
+                    sol_label = "Recorded Solution (outcome unconfirmed)"
+                parts.append(f"  - {att_kind}{att_ts}")
+                if att.error:
+                    parts.append(f"    Original Incident Error: {att.error}")
+                if att.root_cause:
+                    cause_lbl = (
+                        "Recorded Candidate Root Cause (unverified)"
+                        if att.outcome == "unsuccessful"
+                        else "Stored Root Cause"
+                    )
+                    parts.append(f"    {cause_lbl}: {att.root_cause}")
+                if att.solution:
+                    parts.append(f"    {sol_label}: {_condense_prompt_text(att.solution)}")
+                if att.outcome == "unsuccessful":
+                    if att.failure_reason:
+                        parts.append(f"    Stored Failure Reason: {att.failure_reason}")
+                    else:
+                        parts.append(f"    Stored Failure Reason: UNKNOWN — {UNKNOWN_FAILURE_REASON_STATEMENT}")
+            record_lines.append("\n".join(parts))
             continue
 
         if outcome == "successful":
@@ -861,9 +902,166 @@ def _strip_unverified_success_claims(
     return " ".join(kept).strip(), removed_any
 
 
-def _build_stored_facts_summary(memories: list[RecalledIncident]) -> tuple[str, str]:
+_PROTECTED_MODE_CMD_RE = re.compile(
+    r"protected[- ]mode\s*(?:no|false)|^#\s*(?:If\s+)?protected[- ]mode\b",
+    flags=re.IGNORECASE,
+)
+_FIREWALL_MUTATION_CMD_RE = re.compile(
+    r"(?:firewall-cmd\s+--(?:add|remove|permanent|reload)|ufw\s+(?:allow|deny|disable|enable)|iptables\s+-[ADIFR]|nft\s+(?:add|delete|flush))",
+    flags=re.IGNORECASE,
+)
+_PROTECTED_MODE_EVIDENCE_RE = re.compile(
+    r"\bprotected[- ]mode\b|DENIED Redis is running in protected mode",
+    flags=re.IGNORECASE,
+)
+_FIREWALL_EVIDENCE_RE = re.compile(
+    r"\b(?:firewall|iptables|nftables|ufw|firewalld|blocked by firewall|ehostunreach)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _has_security_change_evidence(
+    error_text: str,
+    memories: list[RecalledIncident],
+) -> tuple[bool, bool]:
+    """Check whether pasted error or confirmed stored failure errors prove protected-mode/firewall cause."""
+    evidence_parts = [error_text or ""]
+    for mem in memories:
+        err_meta = mem.metadata.get("error", "").strip()
+        fail_reason = mem.metadata.get("failure_reason", "").strip()
+        if err_meta:
+            evidence_parts.append(err_meta)
+        if fail_reason:
+            evidence_parts.append(fail_reason)
+        for att in get_outcome_attempts(mem):
+            if att.error:
+                evidence_parts.append(att.error)
+            if att.failure_reason:
+                evidence_parts.append(att.failure_reason)
+    joined = "\n".join(evidence_parts)
+    return (
+        bool(_PROTECTED_MODE_EVIDENCE_RE.search(joined)),
+        bool(_FIREWALL_EVIDENCE_RE.search(joined)),
+    )
+
+
+def _sanitize_unverified_security_changes(
+    suggested_fix: str,
+    error_text: str,
+    memories: list[RecalledIncident],
+) -> str:
+    """Remove unsubstantiated recommendations to disable protected-mode or alter firewall rules."""
+    if not suggested_fix.strip():
+        return suggested_fix
+    allow_pm, allow_fw = _has_security_change_evidence(error_text, memories)
+    if allow_pm and allow_fw:
+        return suggested_fix
+
+    steps = _split_numbered_steps(suggested_fix)
+    cleaned_steps: list[str] = []
+    modified = False
+    for step in steps:
+        raw_step_lines = step.splitlines()
+        # Strip standard 3-space continuation indentation before filtering/rebuilding
+        lines = [
+            raw_step_lines[0],
+            *[ln[3:] if ln.startswith("   ") else ln for ln in raw_step_lines[1:]],
+        ]
+        kept_lines: list[str] = []
+        in_fence = False
+        code_buffer: list[str] = []
+        open_fence_tag = ""
+
+        def flush_code_buffer() -> None:
+            nonlocal code_buffer, open_fence_tag, modified
+            non_empty = [c for c in code_buffer if c.strip() and not c.strip().startswith("#")]
+            if non_empty:
+                kept_lines.append(open_fence_tag)
+                kept_lines.extend(code_buffer)
+                kept_lines.append("```")
+            elif code_buffer:
+                modified = True
+            code_buffer = []
+            open_fence_tag = ""
+
+        for ln in lines:
+            st = ln.strip()
+            f_match = _FENCE_LINE_RE.match(st)
+            if f_match:
+                tag_lang = f_match.group(1)
+                if not in_fence:
+                    in_fence = True
+                    open_fence_tag = st
+                    code_buffer = []
+                elif not tag_lang:
+                    in_fence = False
+                    flush_code_buffer()
+                else:
+                    flush_code_buffer()
+                    open_fence_tag = st
+                continue
+
+            if in_fence:
+                if not allow_pm and _PROTECTED_MODE_CMD_RE.search(st):
+                    modified = True
+                    continue
+                if not allow_fw and _FIREWALL_MUTATION_CMD_RE.search(st):
+                    modified = True
+                    continue
+                code_buffer.append(ln)
+                continue
+
+            low = st.lower()
+            if (not allow_pm and "protected-mode" in low) or (not allow_pm and "protected mode" in low):
+                modified = True
+                cleaned_line = re.sub(
+                    r",?\s*(?:and\s+)?(?:that\s+|ensure\s+|set\s+|disable\s+)?`?protected[- ]mode(?:\s*(?:is\s+disabled|no|off|=?\s*no))?`?(?:\s+if\s+needed)?",
+                    "",
+                    ln,
+                    flags=re.IGNORECASE,
+                ).strip()
+                cleaned_line = re.sub(r"\s{2,}", " ", cleaned_line).rstrip(",")
+                if cleaned_line and not cleaned_line.endswith("."):
+                    cleaned_line = cleaned_line + "."
+                if len(cleaned_line) < 12:
+                    continue
+                ln = cleaned_line
+
+            if not allow_fw and _FIREWALL_MUTATION_CMD_RE.search(st):
+                modified = True
+                continue
+            if not allow_fw and re.search(
+                r"\b(?:allow\s+port|open\s+port|modify(?:ing)?\s+firewall|add\s+(?:a\s+)?firewall\s+rule)\b",
+                low,
+            ):
+                modified = True
+                continue
+
+            kept_lines.append(ln)
+
+        if in_fence:
+            flush_code_buffer()
+
+        # Drop steps that became empty or contain only a header colon with no remaining action
+        step_body = "\n".join(kept_lines).strip()
+        if not step_body or re.match(r"^[^:\n]{1,60}:\s*$", step_body):
+            modified = True
+            continue
+        cleaned_steps.append(step_body)
+
+    if not modified:
+        return suggested_fix
+    if not cleaned_steps:
+        return SAFE_FALLBACK_SUGGESTED_FIX
+    return format_suggested_fix(cleaned_steps)
+
+
+def _build_stored_facts_summary(
+    memories: list[RecalledIncident],
+    query: str | None = None,
+) -> tuple[str, str]:
     """Return separate summaries for (confirmed_and_stored_records, unconfirmed_observations)."""
-    grouped = group_recalled_incidents(memories)
+    grouped = group_recalled_incidents(memories, query=query)
     if not grouped:
         return "No historical records were retrieved from Hindsight.", ""
 
@@ -885,8 +1083,31 @@ def _build_stored_facts_summary(memories: list[RecalledIncident]) -> tuple[str, 
             observation_lines.append(f"- `{ref}` [Unconfirmed Observation] — {obs_text}")
             continue
 
+        attempts = get_outcome_attempts(mem)
+        in_conflict = has_conflicting_outcomes(mem) or (ref in conflicting_ids)
+        if in_conflict and len(attempts) > 1:
+            for att in attempts:
+                if att.outcome == "successful":
+                    status = "Successful Attempt (Conflicting Outcomes Exist)"
+                elif att.outcome == "unsuccessful":
+                    status = "Unsuccessful Attempt (Conflicting Outcomes Exist)"
+                else:
+                    status = "Past Incident (outcome unconfirmed)"
+                bits = [f"- `{ref}` [{status}]"]
+                if att.timestamp:
+                    bits.append(f"Recorded at: {att.timestamp}")
+                if att.error:
+                    bits.append(f"Error: {att.error}")
+                if att.solution:
+                    bits.append(f"Recorded solution: {att.solution}")
+                elif att.facts:
+                    bits.append(f"Fact: {att.facts[0]}")
+                if att.outcome == "unsuccessful" and not att.failure_reason.strip():
+                    bits.append(UNKNOWN_FAILURE_REASON_STATEMENT)
+                record_lines.append(" — ".join(bits))
+            continue
+
         outcome = get_incident_outcome(mem)
-        in_conflict = ref in conflicting_ids
         ts = mem.outcome_timestamp or mem.metadata.get("outcome_timestamp")
         if outcome == "successful":
             status = (
@@ -940,8 +1161,13 @@ def _build_stored_facts_summary(memories: list[RecalledIncident]) -> tuple[str, 
 def _enforce_grounding(
     suggestion: IncidentSuggestion,
     memories: list[RecalledIncident],
+    query: str | None = None,
+    error_text: str = "",
 ) -> IncidentSuggestion:
     """Verify historical claims against retrieved Hindsight records and fill unknown gaps."""
+    safe_fix = _sanitize_unverified_security_changes(
+        suggestion.suggested_fix, error_text, memories
+    )
     if not suggestion.used_memory or not memories:
         historical_facts = (
             "No historical Hindsight records were used "
@@ -959,7 +1185,7 @@ def _enforce_grounding(
         clean_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, [])
         return IncidentSuggestion(
             root_cause=clean_root or suggestion.root_cause,
-            suggested_fix=suggestion.suggested_fix,
+            suggested_fix=safe_fix,
             notes=suggestion.notes,
             raw_text=suggestion.raw_text,
             used_memory=suggestion.used_memory,
@@ -970,17 +1196,40 @@ def _enforce_grounding(
             unknown_information=unknown_info,
         )
 
-    grouped = group_recalled_incidents(memories)
+    grouped = group_recalled_incidents(memories, query=query)
+    if not grouped:
+        return _enforce_grounding(
+            IncidentSuggestion(
+                root_cause=suggestion.root_cause,
+                suggested_fix=safe_fix,
+                notes=suggestion.notes,
+                raw_text=suggestion.raw_text,
+                used_memory=True,
+                recalled_count=0,
+                model=suggestion.model,
+                ai_hypotheses=suggestion.ai_hypotheses,
+                unknown_information=suggestion.unknown_information,
+            ),
+            [],
+            query=query,
+            error_text=error_text,
+        )
+
     conflicting_ids = detect_conflicting_incidents(grouped)
     has_conflict = bool(conflicting_ids)
     has_observations = any(is_unconfirmed_observation(m) for m in grouped)
     has_unsuccessful_unknown = any(
+        (att.outcome == "unsuccessful" and not att.failure_reason.strip())
+        for m in grouped
+        for att in get_outcome_attempts(m)
+    ) or any(
         get_incident_outcome(m) == "unsuccessful" and not _has_stored_failure_reason(m)
         for m in grouped
     )
     has_unconflicted_success = any(
-        get_incident_outcome(m) == "successful"
+        not has_conflicting_outcomes(m)
         and (m.metadata.get("incident_id") or m.document_id or m.memory_id) not in conflicting_ids
+        and get_incident_outcome(m) == "successful"
         for m in grouped
     )
     should_strip_success_claims = (
@@ -988,7 +1237,7 @@ def _enforce_grounding(
     )
 
     # Keep confirmed feedback/stored records strictly separated from unconfirmed observations
-    historical_facts, unconfirmed_observations = _build_stored_facts_summary(grouped)
+    historical_facts, unconfirmed_observations = _build_stored_facts_summary(grouped, query=query)
 
     cleaned_notes, notes_had_unsupported = _strip_unsupported_historical_claims(
         suggestion.notes, grouped
@@ -1058,11 +1307,11 @@ def _enforce_grounding(
 
     return IncidentSuggestion(
         root_cause=root_cause,
-        suggested_fix=suggestion.suggested_fix,
+        suggested_fix=safe_fix,
         notes=cleaned_notes,
         raw_text=suggestion.raw_text,
         used_memory=suggestion.used_memory,
-        recalled_count=suggestion.recalled_count,
+        recalled_count=len(grouped),
         model=suggestion.model,
         historical_facts=historical_facts,
         unconfirmed_observations=unconfirmed_observations,
@@ -1077,9 +1326,11 @@ def _parse_suggestion_payload(
     recalled_count: int,
     model: str,
     recalled_memories: list[RecalledIncident] | None = None,
+    query: str | None = None,
+    error_text: str = "",
 ) -> IncidentSuggestion:
     cleaned = _strip_json_fences(raw_text)
-    memories = list(recalled_memories or []) if used_memory else []
+    memories = group_recalled_incidents(list(recalled_memories or []), query=query) if used_memory else []
     parsed, was_partial = _parse_json_dict(cleaned)
 
     if isinstance(parsed, dict):
@@ -1120,13 +1371,13 @@ def _parse_suggestion_payload(
                 notes=notes,
                 raw_text=raw_text.strip(),
                 used_memory=used_memory,
-                recalled_count=recalled_count,
+                recalled_count=len(memories),
                 model=model,
                 historical_facts=historical_facts,
                 ai_hypotheses=ai_hypotheses,
                 unknown_information=unknown_info,
             )
-            return _enforce_grounding(base, memories)
+            return _enforce_grounding(base, memories, query=query, error_text=error_text)
 
     if _looks_like_json_payload(raw_text):
         base = IncidentSuggestion(
@@ -1135,10 +1386,10 @@ def _parse_suggestion_payload(
             notes="Structured JSON parsing failed safely; raw JSON output was withheld from display.",
             raw_text=raw_text.strip(),
             used_memory=used_memory,
-            recalled_count=recalled_count,
+            recalled_count=len(memories),
             model=model,
         )
-        return _enforce_grounding(base, memories)
+        return _enforce_grounding(base, memories, query=query, error_text=error_text)
 
     base = IncidentSuggestion(
         root_cause="Could not isolate structured root cause; see full response below.",
@@ -1146,10 +1397,10 @@ def _parse_suggestion_payload(
         notes="",
         raw_text=raw_text.strip(),
         used_memory=used_memory,
-        recalled_count=recalled_count,
+        recalled_count=len(memories),
         model=model,
     )
-    return _enforce_grounding(base, memories)
+    return _enforce_grounding(base, memories, query=query, error_text=error_text)
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -1268,6 +1519,11 @@ class IncidentResponseAgent:
             f'"{UNKNOWN_FAILURE_REASON_STATEMENT}"\n'
             "6. Never claim a specific troubleshooting step caused failure unless stored evidence confirms it.\n"
             "7. Never claim a solution is guaranteed to work.\n"
+            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Always start with safe, read-only diagnostic commands "
+            "(e.g., checking service status, listening sockets, logs, config settings, connectivity tests) "
+            "before suggesting invasive configuration changes. NEVER recommend disabling Redis protected-mode "
+            "(e.g., protected-mode no) or changing firewall rules (e.g., firewall-cmd --add-port, ufw allow, "
+            "iptables -A/-I) unless the error log or stored failure evidence proves that setting is the cause.\n"
             "Respond ONLY with a single valid JSON object using ONLY these keys "
             "(do NOT repeat full historical records — explicitly stored facts are displayed separately by the app):\n"
             '  "root_cause": concise AI-hypothesized root cause for the current error,\n'
@@ -1280,7 +1536,7 @@ class IncidentResponseAgent:
         )
 
         if use_memory:
-            memory_block = format_recalled_context(recalled_memories)
+            memory_block = format_recalled_context(recalled_memories, query=error_text)
             user_prompt = (
                 f"New Incident Error:\n{error_text.strip()}\n\n"
                 f"Recalled Past Incidents & Outcomes from Hindsight Memory:\n{memory_block}\n\n"
@@ -1332,7 +1588,11 @@ class IncidentResponseAgent:
                 "GROQ_API_KEY is missing. Add your Groq API key to your .env file."
             )
 
-        memories = list(recalled_memories or []) if use_memory else []
+        memories = (
+            group_recalled_incidents(list(recalled_memories or []), query=clean_error)
+            if use_memory
+            else []
+        )
         messages = self._build_messages(
             error_text=clean_error,
             recalled_memories=memories,
@@ -1381,4 +1641,6 @@ class IncidentResponseAgent:
             recalled_count=len(memories),
             model=self.model,
             recalled_memories=memories,
+            query=clean_error,
+            error_text=clean_error,
         )

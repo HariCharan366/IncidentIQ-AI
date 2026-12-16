@@ -23,7 +23,9 @@ from hindsight_store import (
     detect_conflicting_incidents,
     generate_incident_id,
     get_incident_outcome,
+    get_outcome_attempts,
     group_recalled_incidents,
+    has_conflicting_outcomes,
     is_saved_fix_incident,
 )
 
@@ -212,9 +214,48 @@ def _render_recalled_incidents(
             ref = mem.metadata.get("incident_id") or mem.document_id or f"memory-{idx}"
             outcome = get_incident_outcome(mem)
             saved_fix = is_saved_fix_incident(mem)
-            in_conflict = ref in conflicting_ids
+            attempts = get_outcome_attempts(mem)
+            in_conflict = has_conflicting_outcomes(mem) or (ref in conflicting_ids)
 
             with st.container(border=True):
+                if in_conflict and len(attempts) > 1:
+                    st.markdown(f"**{idx}. ⚠️ Conflicting Outcomes (Unverified)** — `{ref}`")
+                    st.caption(
+                        "Both successful and unsuccessful resolution feedback records exist for this incident; "
+                        "neither outcome is independently verified."
+                    )
+                    for att in attempts:
+                        if att.outcome == "successful":
+                            st.markdown("**✅ Successful Attempt (Conflicting Outcomes)**")
+                            att_fix_heading = "**Recorded Successful Attempt (Not Verified — Conflicting Evidence)**"
+                        elif att.outcome == "unsuccessful":
+                            st.markdown("**❌ Unsuccessful Attempt (Conflicting Outcomes)**")
+                            st.warning(
+                                "This attempted solution previously failed to resolve a similar incident. "
+                                "Review why it failed before retrying."
+                            )
+                            att_fix_heading = "**Unsuccessful Attempted Solution**"
+                        else:
+                            st.markdown("**Recorded Incident Attempt (outcome unconfirmed)**")
+                            att_fix_heading = "**Recorded Fix**"
+
+                        if att.error:
+                            st.markdown("**Error**")
+                            st.code(att.error, language=None)
+                        if att.root_cause:
+                            st.markdown(f"**Root Cause:** {att.root_cause}")
+                        if att.solution:
+                            st.markdown(att_fix_heading)
+                            st.markdown(format_suggested_fix(att.solution))
+                        att_meta: list[str] = []
+                        if att.timestamp:
+                            att_meta.append(f"Recorded: {att.timestamp}")
+                        if att.document_id:
+                            att_meta.append(f"Document: `{att.document_id}`")
+                        if att_meta:
+                            st.caption(" | ".join(att_meta))
+                    continue
+
                 if outcome == "successful":
                     if in_conflict:
                         st.markdown(f"**{idx}. ✅ Successful Attempt (Conflicting Outcomes)** — `{ref}`")

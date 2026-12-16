@@ -15,6 +15,7 @@ from hindsight_store import (
     FeedbackRecord,
     HindsightStoreError,
     RecalledIncident,
+    has_conflicting_outcomes,
 )
 
 
@@ -544,14 +545,14 @@ def test_relevance_outranks_saved_fix_in_recalled_ui():
                 [
                     RecalledIncident(
                         memory_id="m-saved",
-                        text="PaymentService ERR-PX77 timeout after cert rotation",
+                        text="PaymentService ERR-PX77 upstream handshake failed after cert rotation",
                         fact_type="world",
                         context="resolved_incident",
                         document_id="resolved-6a0918dd32cd",
                         metadata={
                             "incident_id": "resolved-6a0918dd32cd",
                             "source": "user_resolved",
-                            "error": "PaymentService ERR-PX77 handshake failed",
+                            "error": "PaymentService ERR-PX77 upstream handshake failed",
                             "fix": "Update the certificate bundle and restart PaymentService",
                         },
                         semantic_score=0.723,
@@ -583,3 +584,135 @@ def test_relevance_outranks_saved_fix_in_recalled_ui():
     exact_idx = next(i for i, v in enumerate(md_values) if "**1. Past Incident**" in v and "INC-004" in v)
     saved_idx = next(i for i, v in enumerate(md_values) if "**2. 🆕 Newly Saved Fix**" in v and "resolved-6a0918dd32cd" in v)
     assert exact_idx < saved_idx
+
+
+def test_redis_connection_timeout_ui_filters_unrelated_dedupes_conflicts_and_aligns_sections():
+    class RedisTimeoutMixedStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-nginx",
+                        text="Nginx 502 Bad Gateway upstream timeout",
+                        fact_type="world",
+                        document_id="sample-INC-004",
+                        metadata={"incident_id": "INC-004", "error": "nginx 502", "fix": "Increase timeout"},
+                        semantic_score=0.682,
+                        keyword_score=5.62,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-pg",
+                        text="PostgreSQL QueuePool timeout",
+                        fact_type="world",
+                        document_id="sample-INC-001",
+                        metadata={"incident_id": "INC-001", "error": "sqlalchemy TimeoutError", "fix": "Pool size"},
+                        semantic_score=0.696,
+                        keyword_score=8.31,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-uvicorn",
+                        text="Uvicorn /healthz timed out under load",
+                        fact_type="world",
+                        document_id="sample-INC-008",
+                        metadata={"incident_id": "INC-008", "error": "uvicorn /healthz timed out"},
+                        semantic_score=0.646,
+                        keyword_score=5.95,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-rabbit",
+                        text="RabbitMQ missed heartbeats",
+                        fact_type="world",
+                        document_id="sample-INC-012",
+                        metadata={"incident_id": "INC-012", "error": "kombu RabbitMQ"},
+                        semantic_score=None,
+                        keyword_score=None,
+                        final_score=0.708,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-pay",
+                        text="PaymentService ERR-PX77 upstream handshake failed timeout",
+                        fact_type="observation",
+                        document_id=None,
+                        metadata={},
+                        semantic_score=0.722,
+                        keyword_score=1.72,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-redis-ok",
+                        text="INC-ADD52C6B resolved Redis ECONNREFUSED.",
+                        fact_type="world",
+                        context="resolution_feedback_successful",
+                        document_id="feedback-successful-c279cae528a4",
+                        outcome="successful",
+                        outcome_timestamp="2026-12-16T17:17:24Z",
+                        metadata={"incident_id": "INC-ADD52C6B", "error": "Redis ECONNREFUSED", "attempted_solution": "Start redis", "outcome": "successful"},
+                        semantic_score=0.783,
+                        keyword_score=0.55,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-redis-fail",
+                        text="INC-ADD52C6B failed Redis ECONNREFUSED.",
+                        fact_type="world",
+                        context="resolution_feedback_unsuccessful",
+                        document_id="feedback-unsuccessful-928442bf83e9",
+                        outcome="unsuccessful",
+                        outcome_timestamp="2026-12-16T16:59:40Z",
+                        metadata={"incident_id": "INC-ADD52C6B", "error": "Redis ECONNREFUSED", "attempted_solution": "Start redis", "outcome": "unsuccessful"},
+                        semantic_score=0.729,
+                        keyword_score=2.38,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-redis-oom",
+                        text="INC-002 Redis OOM maxmemory exceeded.",
+                        fact_type="world",
+                        document_id="sample-INC-002",
+                        metadata={"incident_id": "INC-002", "error": "Redis OOM", "fix": "Add TTL"},
+                        semantic_score=0.70,
+                        keyword_score=4.76,
+                    ),
+                ],
+                None,
+            )
+
+    class InspectingAgent(StubAgent):
+        def __init__(self):
+            super().__init__()
+            self.received_incident_ids = []
+
+        def suggest_fix(self, error_text, recalled_memories=None, use_memory=True):
+            self.received_incident_ids = [
+                m.metadata.get("incident_id") or m.document_id
+                for m in (recalled_memories or [])
+            ]
+            return IncidentSuggestion(
+                root_cause="Hypothesized Redis connectivity timeout.",
+                suggested_fix="1. Inspect Redis status:\n\n   ```bash\n   systemctl status redis\n   ```",
+                notes=CONFLICTING_OUTCOME_STATEMENT,
+                raw_text="{}",
+                used_memory=True,
+                recalled_count=len(recalled_memories or []),
+                historical_facts="- `INC-ADD52C6B` [Successful & Unsuccessful Conflicting]\n- `INC-002` [Past Sample Incident]",
+                ai_hypotheses="Hypothesis: Redis process stopped or unreachable.",
+                unknown_information=CONFLICTING_OUTCOME_STATEMENT,
+            )
+
+    store = RedisTimeoutMixedStore()
+    agent = InspectingAgent()
+    at = _new_app(store, agent).run()
+    err = "Redis connection timeout"
+    at.text_area(key="error_input").set_value(err).run()
+    at.button(key="analyze_btn").click().run()
+
+    # Exact same filtered, deduplicated set passed to Agent and UI
+    assert agent.received_incident_ids == ["INC-ADD52C6B", "INC-002"]
+    assert len(at.expander) == 1
+    assert at.expander[0].label == "Recalled Similar Incidents (2)"
+    stored_rec = at.session_state["analysis_by_error"][err]["recalled"]
+    assert has_conflicting_outcomes(stored_rec[0]) is True
+
+    all_text = "\n".join([m.value for m in at.markdown] + [i.value for i in at.info])
+    for unrelated in ("INC-004", "INC-001", "INC-008", "INC-012", "PaymentService", "Nginx", "PostgreSQL", "Uvicorn", "RabbitMQ"):
+        assert unrelated not in all_text
+    assert all_text.count("Conflicting Outcomes (Unverified)") == 1
+    assert "Verified Successful Solution" not in all_text

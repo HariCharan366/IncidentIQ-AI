@@ -13,7 +13,9 @@ from hindsight_store import (
     RecalledIncident,
     detect_conflicting_incidents,
     get_incident_outcome,
+    get_outcome_attempts,
     group_recalled_incidents,
+    has_conflicting_outcomes,
     is_relevant_recalled_memory,
 )
 
@@ -445,17 +447,18 @@ def test_recall_preserves_distinct_outcomes_and_backward_compatibility():
     recalled, note = store.recall_similar_incidents("Redis OOM")
 
     assert note is None
-    # Both feedback documents on the same incident_id stay separate alongside legacy sample
-    assert len(recalled) == 3
-    assert [r.document_id for r in recalled] == [
-        "feedback-successful-222",
-        "feedback-unsuccessful-111",
-        "sample-INC-002",
+    # Both feedback documents on INC-1001 deduplicate into one incident while preserving
+    # distinct outcome attempts in outcome_history alongside legacy sample INC-002.
+    assert len(recalled) == 2
+    assert [r.metadata.get("incident_id") for r in recalled] == ["INC-1001", "INC-002"]
+    assert has_conflicting_outcomes(recalled[0]) is True
+    assert get_incident_outcome(recalled[0]) is None
+    attempts = get_outcome_attempts(recalled[0])
+    assert [(a.document_id, a.outcome, a.timestamp) for a in attempts] == [
+        ("feedback-unsuccessful-111", "unsuccessful", "2026-12-16T15:00:00Z"),
+        ("feedback-successful-222", "successful", "2026-12-16T15:10:00Z"),
     ]
-    assert get_incident_outcome(recalled[0]) == "successful"
-    assert recalled[0].outcome_timestamp == "2026-12-16T15:10:00Z"
-    assert get_incident_outcome(recalled[1]) == "unsuccessful"
-    assert get_incident_outcome(recalled[2]) is None
+    assert get_incident_outcome(recalled[1]) is None
     # Backward compatibility: legacy record with no outcome works cleanly
     assert group_recalled_incidents([RecalledIncident(memory_id="x", text="t", fact_type="world")])[0].outcome is None
 
@@ -507,14 +510,21 @@ def test_conflicting_outcomes_for_same_incident_remain_separate_and_detected():
     ]
 
     grouped = group_recalled_incidents(raw_items)
-    assert len(grouped) == 2
-    assert [g.document_id for g in grouped] == [
-        "feedback-successful-c279cae528a4",
-        "feedback-unsuccessful-928442bf83e9",
+    # Deduplicated into one INC-ADD52C6B incident while preserving both conflicting attempts separately
+    assert len(grouped) == 1
+    assert grouped[0].metadata["incident_id"] == "INC-ADD52C6B"
+    assert has_conflicting_outcomes(grouped[0]) is True
+    assert get_incident_outcome(grouped[0]) is None
+    attempts = get_outcome_attempts(grouped[0])
+    assert [(a.document_id, a.outcome) for a in attempts] == [
+        ("feedback-successful-c279cae528a4", "successful"),
+        ("feedback-unsuccessful-928442bf83e9", "unsuccessful"),
     ]
-    assert get_incident_outcome(grouped[0]) == "successful"
-    assert get_incident_outcome(grouped[1]) == "unsuccessful"
     assert detect_conflicting_incidents(grouped) == {"INC-ADD52C6B"}
+    # Idempotency on already-grouped item
+    re_grouped = group_recalled_incidents(grouped)
+    assert len(re_grouped) == 1
+    assert len(get_outcome_attempts(re_grouped[0])) == 2
 
 
 def test_relevance_filtering_drops_unrelated_low_relevance_observations():
@@ -715,12 +725,15 @@ def test_relevance_filtering_preserves_relevant_confirmed_feedback_and_conflicti
     store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
     recalled, _ = store.recall_similar_incidents("Redis connection failed: ECONNREFUSED 127.0.0.1:6379")
 
-    # Noise observation dropped; relevant confirmed feedback records stay #1/#2 ahead of INC-002,
-    # remain separate, and conflict detection triggers on relevant query.
-    assert [r.document_id for r in recalled] == [
-        "feedback-unsuccessful-1",
-        "feedback-successful-2",
-        "sample-INC-002",
+    # Noise observation dropped; INC-ADD52C6B deduplicates into one entry ahead of INC-002 (OOM)
+    # while keeping both conflicting attempts separate inside outcome_history.
+    assert [r.metadata.get("incident_id") for r in recalled] == [
+        "INC-ADD52C6B",
+        "INC-002",
+    ]
+    assert [(a.document_id, a.outcome) for a in get_outcome_attempts(recalled[0])] == [
+        ("feedback-unsuccessful-1", "unsuccessful"),
+        ("feedback-successful-2", "successful"),
     ]
     assert detect_conflicting_incidents(recalled) == {"INC-ADD52C6B"}
 
@@ -729,7 +742,7 @@ def test_relevance_ranking_outranks_unconfirmed_saved_fix_when_clearly_more_rele
     items = [
         RecalledIncident(
             memory_id="saved-low",
-            text="PaymentService ERR-PX77 timeout after cert rotation",
+            text="PaymentService ERR-PX77 upstream handshake failed after cert rotation",
             fact_type="world",
             context="resolved_incident",
             document_id="resolved-6a0918dd32cd",
@@ -750,3 +763,104 @@ def test_relevance_ranking_outranks_unconfirmed_saved_fix_when_clearly_more_rele
     ]
     ranked = group_recalled_incidents(items, query="502 Bad Gateway: upstream server returned an invalid response.")
     assert [r.document_id for r in ranked] == ["sample-INC-004", "resolved-6a0918dd32cd"]
+
+
+def test_redis_connection_timeout_filters_unrelated_dedupes_conflicts_and_prioritizes_connectivity():
+    fake = FakeHindsightClient()
+    fake.next_recall_response = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="m-postgres",
+                text="Incident INC-001 occurred due to sqlalchemy.exc.TimeoutError: PostgreSQL connection pool exhausted.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-001",
+                metadata={"incident_id": "INC-001", "error": "sqlalchemy.exc.TimeoutError: QueuePool limit reached, timeout 30.00", "fix": "Use session context manager"},
+                scores=SimpleNamespace(semantic=0.696, keyword=8.31, final=0.95),
+            ),
+            SimpleNamespace(
+                id="m-nginx",
+                text="Incident INC-004 occurred due to Nginx 502 Bad Gateway upstream timeout.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-004",
+                metadata={"incident_id": "INC-004", "error": "nginx: upstream prematurely closed connection (502 Bad Gateway)", "fix": "Increase Gunicorn timeout"},
+                scores=SimpleNamespace(semantic=0.682, keyword=5.62, final=0.90),
+            ),
+            SimpleNamespace(
+                id="m-uvicorn",
+                text="Incident INC-008 occurred where uvicorn /healthz timed out under load.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-008",
+                metadata={"incident_id": "INC-008", "error": "uvicorn health check /healthz timed out under load", "fix": "Use httpx.AsyncClient"},
+                scores=SimpleNamespace(semantic=0.646, keyword=5.95, final=0.88),
+            ),
+            SimpleNamespace(
+                id="m-rabbitmq",
+                text="Remediation for INC-012 involves setting broker_heartbeat=0 for RabbitMQ.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-012",
+                metadata={"incident_id": "INC-012", "error": "kombu.exceptions.OperationalError: RabbitMQ missed heartbeats", "fix": "Configure broker_heartbeat"},
+                scores=SimpleNamespace(semantic=None, keyword=None, reranker=None, final=0.708),
+            ),
+            SimpleNamespace(
+                id="m-pay-doc",
+                text="PaymentService experienced checkout request timeouts with error ERR-PX77 upstream handshake failed.",
+                type="world",
+                context="resolved_incident",
+                document_id="resolved-6a0918dd32cd",
+                metadata={"incident_id": "resolved-6a0918dd32cd", "source": "user_resolved", "error": "PaymentService ERR-PX77", "fix": "Update certs"},
+                scores=SimpleNamespace(semantic=0.693, keyword=1.82, final=0.87),
+            ),
+            SimpleNamespace(
+                id="m-pay-obs",
+                text="PaymentService experienced checkout request timeouts with error ERR-PX77 upstream handshake failed.",
+                type="observation",
+                document_id=None,
+                metadata={},
+                scores=SimpleNamespace(semantic=0.722, keyword=1.72, final=0.86),
+            ),
+            SimpleNamespace(
+                id="m-oom",
+                text="Incident INC-002 occurred due to Redis memory exhaustion (maxmemory).",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-002",
+                metadata={"incident_id": "INC-002", "error": "redis.exceptions.ResponseError: OOM command not allowed when used memory > 'maxmemory'", "fix": "Add TTL and allkeys-lru"},
+                scores=SimpleNamespace(semantic=0.71, keyword=6.5, final=0.85),
+            ),
+            SimpleNamespace(
+                id="m-redis-fail",
+                text="Attempted remediation for INC-ADD52C6B Redis ECONNREFUSED 127.0.0.1:6379 was unsuccessful.",
+                type="world",
+                context="resolution_feedback_unsuccessful",
+                document_id="feedback-unsuccessful-928442bf83e9",
+                outcome_timestamp="2026-12-16T16:59:40Z",
+                metadata={"incident_id": "INC-ADD52C6B", "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379", "attempted_solution": "Check redis status", "outcome": "unsuccessful", "outcome_timestamp": "2026-12-16T16:59:40Z"},
+                scores=SimpleNamespace(semantic=0.729, keyword=2.38, final=0.98),
+            ),
+            SimpleNamespace(
+                id="m-redis-ok",
+                text="Incident INC-ADD52C6B Redis ECONNREFUSED 127.0.0.1:6379 was resolved.",
+                type="world",
+                context="resolution_feedback_successful",
+                document_id="feedback-successful-c279cae528a4",
+                outcome_timestamp="2026-12-16T17:17:24Z",
+                metadata={"incident_id": "INC-ADD52C6B", "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379", "attempted_solution": "Start redis and verify bind", "outcome": "successful", "outcome_timestamp": "2026-12-16T17:17:24Z"},
+                scores=SimpleNamespace(semantic=0.735, keyword=0.55, final=0.99),
+            ),
+        ],
+        chunks={},
+    )
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+    recalled, _ = store.recall_similar_incidents("Redis connection timeout")
+
+    # All unrelated non-Redis incidents (Postgres, Nginx, Uvicorn, RabbitMQ, PaymentService) excluded;
+    # INC-ADD52C6B deduplicated into a single incident card and prioritized ahead of Redis OOM (INC-002).
+    assert [r.metadata.get("incident_id") for r in recalled] == ["INC-ADD52C6B", "INC-002"]
+    assert has_conflicting_outcomes(recalled[0]) is True
+    assert get_incident_outcome(recalled[0]) is None
+    assert len(get_outcome_attempts(recalled[0])) == 2
+    assert detect_conflicting_incidents(recalled) == {"INC-ADD52C6B"}

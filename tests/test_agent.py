@@ -693,3 +693,121 @@ def test_unconfirmed_sample_incident_never_claims_verified_or_proven_success():
     assert "successful mitigations" not in result.notes.lower()
     assert "proven actions" not in result.notes.lower()
     assert "Check pod dnsConfig next." in result.notes
+
+
+def test_redis_connection_timeout_safety_filter_and_unified_filtered_set():
+    unsafe_reply = (
+        '{"root_cause": "Redis server on 127.0.0.1:6379 may not be accepting connections.", '
+        '"suggested_fix": "1. Verify Redis status and sockets:\\n\\n```bash\\nsystemctl status redis\\nss -ltnp | grep 6379\\nredis-cli -h 127.0.0.1 -p 6379 ping\\n```\\n\\n'
+        '2. Ensure bind address and disable protected-mode if needed:\\n\\n```bash\\nsed -i \'s/^#*\\\\s*bind.*/bind 127.0.0.1/\' /etc/redis/redis.conf\\nsed -i \'s/^protected-mode.*/protected-mode no/\' /etc/redis/redis.conf\\nsystemctl restart redis\\n```\\n\\n'
+        '3. Open port 6379 in firewall:\\n\\n```bash\\nfirewall-cmd --add-port=6379/tcp --permanent\\nfirewall-cmd --reload\\n```", '
+        '"ai_hypotheses": "Hypothesis 1: Redis daemon is not listening or network timeout occurred.", '
+        '"unknown_information": "Current Redis server logs and network latency are unknown.", '
+        '"notes": "INC-ADD52C6B was verified as successful in fixing Redis. Check connectivity."}'
+    )
+    fake = FakeGroqClient(reply_text=unsafe_reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    raw_memories = [
+        RecalledIncident(
+            memory_id="m-nginx",
+            text="Nginx 502 Bad Gateway upstream timeout",
+            fact_type="world",
+            document_id="sample-INC-004",
+            metadata={"incident_id": "INC-004", "error": "nginx 502", "fix": "Increase timeout"},
+            semantic_score=0.682,
+            keyword_score=5.62,
+        ),
+        RecalledIncident(
+            memory_id="m-pg",
+            text="PostgreSQL QueuePool timeout",
+            fact_type="world",
+            document_id="sample-INC-001",
+            metadata={"incident_id": "INC-001", "error": "sqlalchemy TimeoutError", "fix": "Pool size"},
+            semantic_score=0.696,
+            keyword_score=8.31,
+        ),
+        RecalledIncident(
+            memory_id="m-rabbitmq",
+            text="RabbitMQ heartbeat missed",
+            fact_type="world",
+            document_id="sample-INC-012",
+            metadata={"incident_id": "INC-012", "error": "kombu error"},
+            semantic_score=None,
+            keyword_score=None,
+            final_score=0.708,
+        ),
+        RecalledIncident(
+            memory_id="m-ok",
+            text="INC-ADD52C6B resolved Redis connection failure.",
+            fact_type="world",
+            context="resolution_feedback_successful",
+            document_id="feedback-successful-c279cae528a4",
+            outcome="successful",
+            outcome_timestamp="2026-12-16T17:17:24Z",
+            metadata={
+                "incident_id": "INC-ADD52C6B",
+                "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                "attempted_solution": "Start redis and verify bind",
+                "outcome": "successful",
+                "outcome_timestamp": "2026-12-16T17:17:24Z",
+            },
+            semantic_score=0.783,
+            keyword_score=0.55,
+        ),
+        RecalledIncident(
+            memory_id="m-fail",
+            text="INC-ADD52C6B Redis remediation attempt failed.",
+            fact_type="world",
+            context="resolution_feedback_unsuccessful",
+            document_id="feedback-unsuccessful-928442bf83e9",
+            outcome="unsuccessful",
+            outcome_timestamp="2026-12-16T16:59:40Z",
+            metadata={
+                "incident_id": "INC-ADD52C6B",
+                "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                "attempted_solution": "Start redis and verify bind",
+                "outcome": "unsuccessful",
+                "outcome_timestamp": "2026-12-16T16:59:40Z",
+            },
+            semantic_score=0.729,
+            keyword_score=2.38,
+        ),
+        RecalledIncident(
+            memory_id="m-oom",
+            text="INC-002 Redis OOM maxmemory exhausted.",
+            fact_type="world",
+            document_id="sample-INC-002",
+            metadata={"incident_id": "INC-002", "error": "Redis OOM", "fix": "Add TTL"},
+            semantic_score=0.70,
+            keyword_score=4.76,
+        ),
+    ]
+
+    result = agent.suggest_fix("Redis connection timeout", raw_memories, use_memory=True)
+    user_msg = fake.calls[0]["messages"][1]["content"]
+
+    # Unrelated incidents must be excluded consistently from prompt context, recalled_count, and Explicitly Stored Facts
+    assert result.recalled_count == 2
+    for excluded_id in ("INC-004", "INC-001", "INC-012"):
+        assert excluded_id not in user_msg
+        assert excluded_id not in result.historical_facts
+    assert "INC-ADD52C6B" in user_msg
+    assert "INC-002" in user_msg
+    assert "[CONFLICTING OUTCOMES RECORDED — NOT VERIFIED]" in user_msg
+
+    # Safe diagnostics kept; unsubstantiated protected-mode disable & firewall rule changes stripped
+    assert "systemctl status redis" in result.suggested_fix
+    assert "ss -ltnp | grep 6379" in result.suggested_fix
+    assert "redis-cli -h 127.0.0.1 -p 6379 ping" in result.suggested_fix
+    assert "protected-mode" not in result.suggested_fix.lower()
+    assert "firewall-cmd --add-port" not in result.suggested_fix.lower()
+
+    # Conflicting outcomes must not be claimed verified
+    assert "INC-ADD52C6B was verified as successful" not in result.notes
+    assert CONFLICTING_OUTCOME_STATEMENT in result.notes
+    assert UNKNOWN_FAILURE_REASON_STATEMENT in result.notes
+
+    # When error evidence explicitly proves protected-mode caused the error, remediation stays allowed
+    pm_error = "redis.exceptions.ResponseError: DENIED Redis is running in protected mode because protected mode is enabled"
+    pm_result = agent.suggest_fix(pm_error, raw_memories, use_memory=True)
+    assert "protected-mode" in pm_result.suggested_fix.lower()
