@@ -14,8 +14,11 @@ from agent import (
     UNKNOWN_FAILURE_REASON_STATEMENT,
     GroqAgentError,
     IncidentResponseAgent,
+    detect_unsafe_historical_commands,
     format_recalled_context,
     format_suggested_fix,
+    format_unsafe_historical_preview,
+    sanitize_historical_solution,
 )
 from hindsight_store import RecalledIncident
 
@@ -874,3 +877,89 @@ def test_oversized_error_input_is_truncated_cleanly():
     assert "...[truncated for analysis]" in sent_user_prompt
     assert len(sent_user_prompt) < MAX_INPUT_ERROR_CHARS + 600
     assert result.used_memory is False
+
+
+def test_unsafe_historical_commands_sanitized_in_prompt_and_facts_and_cannot_bypass_filter():
+    unsafe_hist_sol = (
+        "1. Verify status:\n```bash\nsystemctl status redis\n```\n"
+        "2. Disable protected mode and open firewall:\n```bash\n"
+        "sed -i 's/^protected-mode.*/protected-mode no/' /etc/redis/redis.conf\n"
+        "firewall-cmd --add-port=6379/tcp --permanent\n"
+        "redis-cli FLUSHALL\n"
+        "```\n"
+        "3. Restart Redis:\nsystemctl restart redis"
+    )
+    mem_hist = RecalledIncident(
+        memory_id="m-hist-unsafe",
+        text="INC-ADD52C6B Redis connection failed: ECONNREFUSED 127.0.0.1:6379.",
+        fact_type="world",
+        context="resolution_feedback_unsuccessful",
+        document_id="feedback-unsuccessful-unsafe",
+        outcome="unsuccessful",
+        outcome_timestamp="2026-12-16T16:59:40Z",
+        metadata={
+            "incident_id": "INC-ADD52C6B",
+            # Historical error mentions protected mode — must NOT bypass current sanitization!
+            "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379 (old note mentioned protected mode)",
+            "attempted_solution": unsafe_hist_sol,
+            "outcome": "unsuccessful",
+            "outcome_timestamp": "2026-12-16T16:59:40Z",
+        },
+        semantic_score=0.80,
+        keyword_score=3.5,
+    )
+
+    flags = detect_unsafe_historical_commands(unsafe_hist_sol)
+    assert any("protected-mode" in f for f in flags)
+    assert any("firewall" in f for f in flags)
+    assert any("destructive" in f for f in flags)
+
+    sanitized_prompt, _ = sanitize_historical_solution(unsafe_hist_sol)
+    assert "protected-mode no" not in sanitized_prompt.lower()
+    assert "firewall-cmd" not in sanitized_prompt.lower()
+    assert "flushall" not in sanitized_prompt.lower()
+    assert "systemctl status redis" in sanitized_prompt
+
+    preview_ui, ui_flags = format_unsafe_historical_preview(unsafe_hist_sol)
+    assert ui_flags
+    assert "UNSAFE — DO NOT RUN BY DEFAULT" in preview_ui
+
+    ctx = format_recalled_context([mem_hist], query="Redis connection timeout while connecting to 127.0.0.1:6379")
+    assert "protected-mode no" not in ctx.lower()
+    assert "firewall-cmd" not in ctx.lower()
+    assert "flushall" not in ctx.lower()
+    assert "Security Review Notice" in ctx
+    assert "not an exact match" in ctx.lower()
+
+    reply = (
+        '{"root_cause": "Hypothesized timeout (candidate INC-ADD52C6B exists for ECONNREFUSED).", '
+        '"suggested_fix": "1. Run read-only check:\\n```bash\\nss -ltnp | grep 6379\\n```\\n\\n'
+        '2. Disable protected mode and open firewall:\\n```bash\\n'
+        'CONFIG SET protected-mode no\\nfirewall-cmd --add-port=6379/tcp --permanent\\nufw disable\\n```\\n\\n'
+        '3. Verify Redis ping:\\n```bash\\nredis-cli -h 127.0.0.1 -p 6379 ping\\n```", '
+        '"ai_hypotheses": "Hypothesis: service unreachable or slow network.", '
+        '"unknown_information": "Runtime diagnostics not yet executed.", '
+        '"notes": "Related to INC-ADD52C6B.\\n```bash\\nprotected-mode no\\n```"}'
+    )
+    fake = FakeGroqClient(reply_text=reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    result = agent.suggest_fix(
+        "Redis connection timeout while connecting to 127.0.0.1:6379",
+        [mem_hist],
+        use_memory=True,
+    )
+
+    fix_low = result.suggested_fix.lower()
+    assert "protected-mode" not in fix_low
+    assert "firewall-cmd" not in fix_low
+    assert "ufw disable" not in fix_low
+    assert "ss -ltnp | grep 6379" in fix_low
+    assert "redis-cli -h 127.0.0.1 -p 6379 ping" in fix_low
+
+    # Concise stored facts and notes preserve valid IDs without duplicating code blocks
+    assert "INC-ADD52C6B" in result.historical_facts
+    assert "```" not in result.historical_facts
+    assert "Security review required" in result.historical_facts
+    assert "Related connectivity symptom" in result.historical_facts
+    assert "```" not in result.notes
+    assert "INC-ADD52C6B" in result.notes

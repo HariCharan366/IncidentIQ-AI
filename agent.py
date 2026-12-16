@@ -17,6 +17,8 @@ from groq import Groq
 
 from hindsight_store import (
     RecalledIncident,
+    classify_symptom_match,
+    describe_symptom_match,
     detect_conflicting_incidents,
     get_incident_outcome,
     get_outcome_attempts,
@@ -33,7 +35,7 @@ DEFAULT_MAX_BACKOFF_SECONDS = 15.0
 MAX_PROMPT_FIX_CHARS = 500
 MAX_INPUT_ERROR_CHARS = 8000
 STATE_CHANGING_STEP_NOTE = (
-    "Note (state-changing): Modifies runtime, data, or configuration state — "
+    "Note (state-changing): Run ONLY after read-only diagnostics confirm the root cause; "
     "verify impact and take a backup before running."
 )
 
@@ -277,6 +279,9 @@ def format_recalled_context(
             has_confirmed_feedback = True
             header = f"[{idx}] [CONFLICTING OUTCOMES RECORDED — NOT VERIFIED] (ref={incident_id})"
             parts = [header]
+            symptom_note = describe_symptom_match(query, mem)
+            if symptom_note:
+                parts.append(f"  Symptom Match: {symptom_note}")
             for att_idx, att in enumerate(attempts, start=1):
                 att_ts = f", recorded_at={att.timestamp}" if att.timestamp else ""
                 if att.outcome == "successful":
@@ -299,7 +304,14 @@ def format_recalled_context(
                     )
                     parts.append(f"    {cause_lbl}: {att.root_cause}")
                 if att.solution:
-                    parts.append(f"    {sol_label}: {_condense_prompt_text(att.solution)}")
+                    safe_sol, sol_flags = sanitize_historical_solution(att.solution)
+                    if safe_sol:
+                        parts.append(f"    {sol_label}: {_condense_prompt_text(safe_sol)}")
+                    if sol_flags:
+                        parts.append(
+                            f"    Security Review Notice: Stored text included unsafe command(s) "
+                            f"({', '.join(sol_flags)}), which were withheld and must NOT be recommended."
+                        )
                 if att.outcome == "unsuccessful":
                     if att.failure_reason:
                         parts.append(f"    Stored Failure Reason: {att.failure_reason}")
@@ -334,6 +346,9 @@ def format_recalled_context(
         conflict_tag = " [CONFLICTING OUTCOME RECORDED]" if in_conflict else ""
         header = f"[{idx}] [{kind}]{conflict_tag} (ref={incident_id}{ts_suffix})"
         parts = [header]
+        symptom_note = describe_symptom_match(query, mem)
+        if symptom_note:
+            parts.append(f"Symptom Match: {symptom_note}")
 
         err_val = mem.metadata.get("error", "").strip()
         cause_val = mem.metadata.get("root_cause", "").strip()
@@ -350,7 +365,14 @@ def format_recalled_context(
         if cause_val:
             parts.append(f"{cause_label}: {cause_val}")
         if fix_val:
-            parts.append(f"{fix_label}: {_condense_prompt_text(fix_val)}")
+            safe_fix_val, fix_flags = sanitize_historical_solution(fix_val)
+            if safe_fix_val:
+                parts.append(f"{fix_label}: {_condense_prompt_text(safe_fix_val)}")
+            if fix_flags:
+                parts.append(
+                    f"Security Review Notice: Stored text included unsafe command(s) "
+                    f"({', '.join(fix_flags)}), which were withheld and must NOT be recommended."
+                )
         if support_val:
             parts.append(f"Supporting Context: {support_val}")
         if outcome == "unsuccessful":
@@ -360,11 +382,19 @@ def format_recalled_context(
                 parts.append(f"Stored Failure Reason: UNKNOWN — {UNKNOWN_FAILURE_REASON_STATEMENT}")
 
         if not fix_val:
+            raw_fallback = mem.chunk_text.strip() if mem.chunk_text else " | ".join(mem.matched_facts or (mem.text,))
+            safe_fb, fb_flags = sanitize_historical_solution(raw_fallback)
             if mem.chunk_text:
-                parts.append(mem.chunk_text.strip())
+                if safe_fb:
+                    parts.append(safe_fb)
             else:
-                facts = mem.matched_facts or (mem.text,)
-                parts.append("Stored Facts: " + " | ".join(facts))
+                if safe_fb:
+                    parts.append("Stored Facts: " + safe_fb)
+            if fb_flags:
+                parts.append(
+                    f"Security Review Notice: Stored text included unsafe command(s) "
+                    f"({', '.join(fb_flags)}), which were withheld and must NOT be recommended."
+                )
         record_lines.append("\n".join(parts))
 
     sections: list[str] = []
@@ -925,6 +955,9 @@ _DESTRUCTIVE_CMD_RE = re.compile(
     r"|\b(?:drop\s+(?:database|schema|table)|truncate\s+table)\b"
     r"|\brm\s+-(?:[a-zA-Z]*r[a-zA-Z]*|--recursive)\b"
     r"|\bdd\s+if=[^\n]*\bof=/dev/"
+    r"|\bufw\s+disable\b"
+    r"|\biptables\s+-F\b"
+    r"|\bnft\s+flush\b"
     r"|(?:curl|wget)[^\n]*(?:\s--insecure\b|\s-k\b)"
     r"|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0\b"
     r"|verify\s*=\s*False\b"
@@ -963,6 +996,14 @@ _PROTECTED_MODE_EVIDENCE_RE = re.compile(
 )
 _FIREWALL_EVIDENCE_RE = re.compile(
     r"\b(?:firewall|iptables|nftables|ufw|firewalld|blocked by firewall|ehostunreach)\b",
+    flags=re.IGNORECASE,
+)
+_UNBACKED_CONFIG_EDIT_RE = re.compile(
+    r"(?:\bsed\s+-i\b|\btee\s+(?:-a\s+)?/etc/|>\s*/etc/)",
+    flags=re.IGNORECASE,
+)
+_CONFIG_FILE_EVIDENCE_RE = re.compile(
+    r"\b(?:redis\.conf|nginx\.conf|pg_hba\.conf|postgresql\.conf|gunicorn\.service|invalid\s+configuration)\b",
     flags=re.IGNORECASE,
 )
 
@@ -1041,25 +1082,120 @@ def _has_security_change_evidence(
     error_text: str,
     memories: list[RecalledIncident],
 ) -> tuple[bool, bool]:
-    """Check whether pasted error or confirmed stored failure errors prove protected-mode/firewall cause."""
-    evidence_parts = [error_text or ""]
-    for mem in memories:
-        err_meta = mem.metadata.get("error", "").strip()
-        fail_reason = mem.metadata.get("failure_reason", "").strip()
-        if err_meta:
-            evidence_parts.append(err_meta)
-        if fail_reason:
-            evidence_parts.append(fail_reason)
-        for att in get_outcome_attempts(mem):
-            if att.error:
-                evidence_parts.append(att.error)
-            if att.failure_reason:
-                evidence_parts.append(att.failure_reason)
-    joined = "\n".join(evidence_parts)
+    """Check whether ONLY the current error_text explicitly proves protected-mode or firewall cause.
+
+    Never allow unsafe historical memories to relax sanitization rules.
+    """
+    _ = memories  # Historical records must never bypass current safety sanitization
+    current_error = error_text or ""
     return (
-        bool(_PROTECTED_MODE_EVIDENCE_RE.search(joined)),
-        bool(_FIREWALL_EVIDENCE_RE.search(joined)),
+        bool(_PROTECTED_MODE_EVIDENCE_RE.search(current_error)),
+        bool(_FIREWALL_EVIDENCE_RE.search(current_error)),
     )
+
+
+def _classify_unsafe_line(line: str) -> str | None:
+    """Return a short reason label if an isolated command/prose line is security-unsafe."""
+    st = line.strip()
+    if not st or st.startswith("```"):
+        return None
+    low = st.lower()
+    if _PROTECTED_MODE_CMD_RE.search(st) or (
+        ("protected-mode" in low or "protected mode" in low)
+        and any(w in low for w in ("no", "false", "off", "disable", "set ", "ensure "))
+    ):
+        return "disables Redis protected-mode"
+    if _FIREWALL_MUTATION_CMD_RE.search(st) or re.search(
+        r"\b(?:allow\s+port|open\s+port|disable\s+firewall|modify(?:ing)?\s+firewall|add\s+(?:a\s+)?firewall\s+rule)\b",
+        low,
+    ):
+        return "modifies or disables firewall rules"
+    if _DESTRUCTIVE_CMD_RE.search(st) or _DESTRUCTIVE_PROSE_RE.search(low):
+        if any(tok in low for tok in ("insecure", "verify=false", "ssl_verify", "tls", "auth", "trust", " -k")):
+            return "weakens TLS or authentication"
+        return "contains destructive shell/database command"
+    return None
+
+
+def detect_unsafe_historical_commands(text: str) -> list[str]:
+    """Inspect historical solution text and return unique safety/security review reasons."""
+    if not (text or "").strip():
+        return []
+    reasons: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in text.splitlines():
+        reason = _classify_unsafe_line(raw_ln)
+        if reason and reason not in seen:
+            seen.add(reason)
+            reasons.append(reason)
+    return reasons
+
+
+def sanitize_historical_solution(text: str) -> tuple[str, list[str]]:
+    """Strip unsafe commands from historical solution text before LLM prompting or concise summaries."""
+    clean_input = (text or "").strip()
+    if not clean_input:
+        return "", []
+    reasons = detect_unsafe_historical_commands(clean_input)
+    if not reasons:
+        return clean_input, []
+    safe_lines: list[str] = []
+    for raw_ln in clean_input.splitlines():
+        if _classify_unsafe_line(raw_ln) is not None:
+            # Preserve surrounding safe prose prefix if a trailing clause disabled protected-mode
+            low = raw_ln.lower()
+            if ("protected-mode" in low or "protected mode" in low) and not _FENCE_LINE_RE.match(raw_ln.strip()):
+                stripped_clause = re.sub(
+                    r",?\s*(?:and\s+)?(?:that\s+|ensure\s+|set\s+|disable\s+)?`?protected[- ]mode(?:\s*(?:is\s+disabled|no|off|=?\s*no))?`?(?:\s+if\s+needed)?",
+                    "",
+                    raw_ln,
+                    flags=re.IGNORECASE,
+                ).strip(" ,:")
+                if stripped_clause and len(stripped_clause) >= 12 and not stripped_clause.endswith(":"):
+                    safe_lines.append(stripped_clause)
+            continue
+        safe_lines.append(raw_ln)
+    sanitized = "\n".join(safe_lines).strip()
+    if not sanitized:
+        sanitized = "[Unsafe historical steps omitted pending security review]"
+    return sanitized, reasons
+
+
+def format_unsafe_historical_preview(text: str) -> tuple[str, list[str]]:
+    """Annotate unsafe commands inside full historical record cards without deleting Hindsight history."""
+    clean_input = (text or "").strip()
+    if not clean_input:
+        return "", []
+    reasons = detect_unsafe_historical_commands(clean_input)
+    if not reasons:
+        return format_suggested_fix(clean_input), []
+    formatted = format_suggested_fix(clean_input)
+    out_lines: list[str] = []
+    in_fence = False
+    for raw_ln in formatted.splitlines():
+        st = raw_ln.strip()
+        f_match = _FENCE_LINE_RE.match(st)
+        if f_match:
+            if not in_fence:
+                in_fence = True
+            elif not f_match.group(1):
+                in_fence = False
+            out_lines.append(raw_ln)
+            continue
+        reason = _classify_unsafe_line(raw_ln)
+        if reason is not None:
+            indent = raw_ln[: len(raw_ln) - len(raw_ln.lstrip())]
+            if in_fence:
+                out_lines.append(
+                    f"{indent}# [UNSAFE — DO NOT RUN BY DEFAULT ({reason}); SECURITY REVIEW REQUIRED] {st}"
+                )
+            else:
+                out_lines.append(
+                    f"{indent}[Security review required — {reason}; historical command not shown as default action]"
+                )
+            continue
+        out_lines.append(raw_ln)
+    return "\n".join(out_lines), reasons
 
 
 def _sanitize_unverified_security_changes(
@@ -1071,6 +1207,7 @@ def _sanitize_unverified_security_changes(
     if not suggested_fix.strip():
         return suggested_fix
     allow_pm, allow_fw = _has_security_change_evidence(error_text, memories)
+    allow_cfg_edit = bool(_CONFIG_FILE_EVIDENCE_RE.search(error_text or ""))
 
     steps = _split_numbered_steps(suggested_fix)
     cleaned_steps: list[str] = []
@@ -1118,6 +1255,9 @@ def _sanitize_unverified_security_changes(
 
             if in_fence:
                 if _DESTRUCTIVE_CMD_RE.search(st):
+                    modified = True
+                    continue
+                if not allow_cfg_edit and _UNBACKED_CONFIG_EDIT_RE.search(st):
                     modified = True
                     continue
                 if not allow_pm and _PROTECTED_MODE_CMD_RE.search(st):
@@ -1183,11 +1323,39 @@ def _sanitize_unverified_security_changes(
     return format_suggested_fix(cleaned_steps)
 
 
+def _summarize_concise_solution(solution: str, max_chars: int = 120) -> tuple[str, list[str]]:
+    """Produce a concise single-line summary without duplicating multi-line code blocks."""
+    raw = (solution or "").strip()
+    if not raw:
+        return "", []
+    sanitized, flags = sanitize_historical_solution(raw)
+    if flags and sanitized.startswith("[Unsafe historical steps omitted"):
+        return sanitized, flags
+    # Strip fenced code blocks and collapse whitespace so full command lists live only in Recalled Incidents
+    no_fences = re.sub(r"```[\s\S]*?```", " ", sanitized)
+    single_line = re.sub(r"\s+", " ", no_fences).strip()
+    had_multi = len(raw.splitlines()) > 1 or "```" in raw
+    if not single_line:
+        return "(see full record in Recalled Similar Incidents below)", flags
+    if len(single_line) > max_chars:
+        return single_line[: max_chars - 3].rstrip() + "... (see Recalled Similar Incidents below)", flags
+    if had_multi and len(raw) > max_chars:
+        return single_line + " (see Recalled Similar Incidents below)", flags
+    return single_line, flags
+
+
+def _condense_concise_notes(notes_text: str) -> str:
+    """Remove full code blocks repeated in Notes/References while keeping concise IDs and warnings."""
+    cleaned = re.sub(r"```[\s\S]*?```", "", notes_text or "")
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned
+
+
 def _build_stored_facts_summary(
     memories: list[RecalledIncident],
     query: str | None = None,
 ) -> tuple[str, str]:
-    """Return separate summaries for (confirmed_and_stored_records, unconfirmed_observations)."""
+    """Return concise separated summaries for (confirmed_and_stored_records, unconfirmed_observations)."""
     grouped = group_recalled_incidents(memories, query=query)
     if not grouped:
         return "No historical records were retrieved from Hindsight.", ""
@@ -1210,6 +1378,13 @@ def _build_stored_facts_summary(
             observation_lines.append(f"- `{ref}` [Unconfirmed Observation] — {obs_text}")
             continue
 
+        rel = classify_symptom_match(query, mem)
+        rel_tag = (
+            "[Related connectivity symptom — not exact match]"
+            if rel == "related_connectivity"
+            else ("[Different symptom — reference only]" if rel == "different_mode" else "")
+        )
+
         attempts = get_outcome_attempts(mem)
         in_conflict = has_conflicting_outcomes(mem) or (ref in conflicting_ids)
         if in_conflict and len(attempts) > 1:
@@ -1221,16 +1396,25 @@ def _build_stored_facts_summary(
                 else:
                     status = "Past Incident (outcome unconfirmed)"
                 bits = [f"- `{ref}` [{status}]"]
+                if rel_tag:
+                    bits.append(rel_tag)
                 if att.timestamp:
                     bits.append(f"Recorded at: {att.timestamp}")
                 if att.error:
                     bits.append(f"Error: {att.error}")
                 if att.solution:
-                    bits.append(f"Recorded solution: {att.solution}")
+                    sol_sum, sol_flags = _summarize_concise_solution(att.solution)
+                    bits.append(f"Recorded solution: {sol_sum}")
+                    if sol_flags:
+                        bits.append(f"[Security review required: {'; '.join(sol_flags)}]")
                 elif att.facts:
-                    bits.append(f"Fact: {att.facts[0]}")
-                if att.outcome == "unsuccessful" and not att.failure_reason.strip():
-                    bits.append(UNKNOWN_FAILURE_REASON_STATEMENT)
+                    fact_sum, _ = _summarize_concise_solution(att.facts[0])
+                    bits.append(f"Fact: {fact_sum}")
+                if att.outcome == "unsuccessful":
+                    if att.failure_reason.strip():
+                        bits.append(f"Failure reason: {att.failure_reason.strip()}")
+                    else:
+                        bits.append(UNKNOWN_FAILURE_REASON_STATEMENT)
                 record_lines.append(" — ".join(bits))
             continue
 
@@ -1254,6 +1438,8 @@ def _build_stored_facts_summary(
             status = "Past Sample Incident (outcome unconfirmed)"
 
         summary_bits = [f"- `{ref}` [{status}]"]
+        if rel_tag:
+            summary_bits.append(rel_tag)
         if ts:
             summary_bits.append(f"Recorded at: {ts}")
         err_val = mem.metadata.get("error", "").strip()
@@ -1265,12 +1451,21 @@ def _build_stored_facts_summary(
         if err_val:
             summary_bits.append(f"Error: {err_val}")
         if fix_val:
-            summary_bits.append(f"Recorded solution: {fix_val}")
+            fix_sum, fix_flags = _summarize_concise_solution(fix_val)
+            summary_bits.append(f"Recorded solution: {fix_sum}")
+            if fix_flags:
+                summary_bits.append(f"[Security review required: {'; '.join(fix_flags)}]")
         elif mem.text.strip():
-            summary_bits.append(f"Fact: {mem.text.strip()}")
+            fact_sum, fact_flags = _summarize_concise_solution(mem.text.strip())
+            summary_bits.append(f"Fact: {fact_sum}")
+            if fact_flags:
+                summary_bits.append(f"[Security review required: {'; '.join(fact_flags)}]")
 
-        if outcome == "unsuccessful" and not _has_stored_failure_reason(mem):
-            summary_bits.append(UNKNOWN_FAILURE_REASON_STATEMENT)
+        if outcome == "unsuccessful":
+            if _has_stored_failure_reason(mem):
+                summary_bits.append(f"Failure reason: {mem.metadata.get('failure_reason', '').strip()}")
+            else:
+                summary_bits.append(UNKNOWN_FAILURE_REASON_STATEMENT)
         record_lines.append(" — ".join(summary_bits))
 
     if conflicting_ids:
@@ -1375,6 +1570,7 @@ def _enforce_grounding(
     cleaned_notes, notes_had_bad_id = _strip_hallucinated_incident_ids(
         cleaned_notes, grouped, error_text
     )
+    cleaned_notes = _condense_concise_notes(cleaned_notes)
     notes_had_unsupported = notes_had_unsupported or notes_had_bad_id
     if should_strip_success_claims:
         cleaned_notes, removed_claim = _strip_unverified_success_claims(
@@ -1655,25 +1851,24 @@ class IncidentResponseAgent:
             "retrieved evidence, explicitly state: "
             f'"{UNKNOWN_FAILURE_REASON_STATEMENT}"\n'
             "6. Never claim a specific troubleshooting step caused failure unless stored evidence confirms it.\n"
-            "7. Never claim a solution is guaranteed to work.\n"
-            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Order remediation steps as: "
-            "(1) read-only diagnostics, (2) evidence collection, (3) root-cause verification, "
-            "(4) low-risk corrective actions (backing up configuration files before editing), and "
-            "(5) post-fix verification. NEVER recommend disabling authentication or TLS/SSL verification, "
-            "disabling Redis protected-mode (e.g., protected-mode no) or changing firewall rules "
-            "(e.g., firewall-cmd --add-port, ufw allow, iptables -A/-I) without evidence, "
-            "flushing caches (FLUSHALL/FLUSHDB), dropping databases/tables, running destructive shell commands "
-            "(such as recursive rm), overwriting config files without backups, or blind service restarts "
-            "without prior diagnosis. Explicitly label steps that alter system state.\n"
+            "7. Never claim a solution is guaranteed to work, and NEVER claim any root cause is confirmed "
+            "without diagnostic evidence.\n"
+            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Always start with read-only diagnostics and evidence "
+            "collection before suggesting corrective changes. Use evidence from those diagnostic checks "
+            "as prerequisites ('Only if diagnostics show...') before any state-changing fix. NEVER suggest "
+            "configuration edits, service restarts, protected-mode changes (`protected-mode no`), firewall "
+            "modifications (`firewall-cmd`, `ufw`, `iptables`), disabling auth/TLS verification, flushing caches "
+            "(`FLUSHALL`/`FLUSHDB`), dropping databases/tables, or destructive shell commands without explicit "
+            "supporting evidence. End with safe read-only verification commands, and clearly label any state-changing step.\n"
             "Respond ONLY with a single valid JSON object using ONLY these keys "
-            "(do NOT repeat full historical records — explicitly stored facts are displayed separately by the app):\n"
-            '  "root_cause": concise AI-hypothesized root cause for the current error,\n'
+            "(do NOT repeat full historical records or code blocks inside notes — full records are shown separately):\n"
+            '  "root_cause": concise unconfirmed AI-hypothesized root cause pending diagnostics,\n'
             '  "suggested_fix": concise Markdown string formatted as a numbered list (1., 2., 3.) '
             "with CLI commands, SQL, or config snippets inside fenced markdown code blocks (```bash ... ```). "
             "Do NOT wrap the whole field inside an outer ```markdown code fence,\n"
             '  "ai_hypotheses": your AI-generated hypotheses for the current error (clearly framed as hypotheses),\n'
             '  "unknown_information": details missing/unknown from the records (including the exact unknown-failure statement above if applicable),\n'
-            '  "notes": brief grounded summary citing matching incident IDs and outcomes concisely.'
+            '  "notes": concise 2-3 sentence summary citing matching incident IDs, symptom differences (if any), and outcome status without repeating full commands.'
         )
 
         if use_memory:
@@ -1699,7 +1894,8 @@ class IncidentResponseAgent:
                 "'proven solution', or is a 'confirmed incident' unless an unconflicted SUCCESSFUL "
                 "feedback record exists.\n"
                 "- Clearly separate confirmed feedback records, unconfirmed observations, "
-                "AI-generated hypotheses, and unknown information, and never claim any fix is guaranteed to work."
+                "AI-generated hypotheses, and unknown information, explain why related connectivity symptoms "
+                "(e.g., ECONNREFUSED vs timeout) differ when non-exact, and never claim any root cause or fix is confirmed without evidence."
             )
         else:
             user_prompt = (

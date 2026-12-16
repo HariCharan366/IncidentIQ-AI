@@ -11,6 +11,8 @@ from hindsight_store import (
     HindsightStoreError,
     IncidentMemoryStore,
     RecalledIncident,
+    classify_symptom_match,
+    describe_symptom_match,
     detect_conflicting_incidents,
     get_incident_outcome,
     get_outcome_attempts,
@@ -941,3 +943,56 @@ def test_disjoint_failure_mode_filters_low_semantic_postgres_pool_from_postgres_
 
     assert [r.metadata["incident_id"] for r in recalled] == ["INC-019"]
     assert not any(r.metadata.get("incident_id") == "INC-001" for r in recalled)
+
+
+def test_redis_timeout_vs_econnrefused_symptom_matching_and_scoring():
+    from hindsight_store import _mode_alignment_adjustment
+
+    query = "Redis connection timeout while connecting to 127.0.0.1:6379"
+    rec_timeout = RecalledIncident(
+        memory_id="m-timeout",
+        text="Redis socket timeout on 127.0.0.1:6379 under packet loss.",
+        fact_type="world",
+        context="past_incident",
+        document_id="sample-INC-TMO",
+        metadata={"incident_id": "INC-TMO", "error": "Redis connection timeout"},
+        semantic_score=0.78,
+        keyword_score=3.5,
+    )
+    rec_refused = RecalledIncident(
+        memory_id="m-refused",
+        text="INC-ADD52C6B Redis connection failed: ECONNREFUSED 127.0.0.1:6379.",
+        fact_type="world",
+        context="resolution_feedback_unsuccessful",
+        document_id="feedback-unsuccessful-1",
+        outcome="unsuccessful",
+        metadata={"incident_id": "INC-ADD52C6B", "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379"},
+        semantic_score=0.78,
+        keyword_score=3.5,
+    )
+    rec_oom = RecalledIncident(
+        memory_id="m-oom",
+        text="INC-002 Redis OOM maxmemory exhausted.",
+        fact_type="world",
+        context="past_incident",
+        document_id="sample-INC-002",
+        metadata={"incident_id": "INC-002", "error": "Redis OOM command not allowed when used memory > maxmemory"},
+        semantic_score=0.78,
+        keyword_score=3.5,
+    )
+
+    assert classify_symptom_match(query, rec_timeout) == "exact"
+    assert classify_symptom_match(query, rec_refused) == "related_connectivity"
+    assert classify_symptom_match(query, rec_oom) == "different_mode"
+
+    # Timeout exact match boosted (+0.08), ECONNREFUSED penalized (-0.03), OOM penalized deeper (-0.12)
+    assert _mode_alignment_adjustment(query, rec_timeout) > 0
+    assert _mode_alignment_adjustment(query, rec_refused) < 0
+    assert _mode_alignment_adjustment(query, rec_oom) < _mode_alignment_adjustment(query, rec_refused)
+
+    ranked = group_recalled_incidents([rec_oom, rec_refused, rec_timeout], query=query)
+    assert [r.metadata["incident_id"] for r in ranked] == ["INC-TMO", "INC-ADD52C6B", "INC-002"]
+
+    desc = describe_symptom_match(query, rec_refused)
+    assert "not an exact match" in desc.lower()
+    assert "econnrefused" in desc.lower() and "timeout" in desc.lower()

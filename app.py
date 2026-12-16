@@ -15,6 +15,7 @@ from agent import (
     IncidentSuggestion,
     format_suggested_fix,
     format_unconfirmed_observation_text,
+    format_unsafe_historical_preview,
     is_unconfirmed_observation,
 )
 from hindsight_store import (
@@ -22,6 +23,7 @@ from hindsight_store import (
     HindsightStoreError,
     IncidentMemoryStore,
     RecalledIncident,
+    describe_symptom_match,
     detect_conflicting_incidents,
     generate_incident_id,
     get_incident_outcome,
@@ -290,10 +292,13 @@ def _render_recalled_incidents(
             saved_fix = is_saved_fix_incident(mem)
             attempts = get_outcome_attempts(mem)
             in_conflict = has_conflicting_outcomes(mem) or (ref in conflicting_ids)
+            symptom_note = describe_symptom_match(query, mem)
 
             with st.container(border=True):
                 if in_conflict and len(attempts) > 1:
                     st.markdown(f"**{idx}. ⚠️ Conflicting Outcomes (Unverified)** — `{ref}`")
+                    if symptom_note:
+                        st.caption(symptom_note)
                     st.caption(
                         "Both successful and unsuccessful resolution feedback records exist for this incident; "
                         "neither outcome is independently verified."
@@ -323,7 +328,13 @@ def _render_recalled_incidents(
                             st.markdown(f"**Failure Reason:** {reason_txt}")
                         if att.solution:
                             st.markdown(att_fix_heading)
-                            st.markdown(format_suggested_fix(att.solution))
+                            safe_preview, unsafe_flags = format_unsafe_historical_preview(att.solution)
+                            if unsafe_flags:
+                                st.warning(
+                                    f"Security review required: this historical record contains unsafe "
+                                    f"command(s) ({', '.join(unsafe_flags)}). Do not execute as a default fix."
+                                )
+                            st.markdown(safe_preview)
                         att_meta: list[str] = []
                         if att.timestamp:
                             att_meta.append(f"Recorded: {att.timestamp}")
@@ -356,6 +367,8 @@ def _render_recalled_incidents(
                 else:
                     st.markdown(f"**{idx}. Past Incident** — `{ref}`")
                     fix_heading = "**Recorded Fix**"
+                if symptom_note:
+                    st.caption(symptom_note)
 
                 err_text = mem.metadata.get("error", "").strip()
                 cause_text = mem.metadata.get("root_cause", "").strip()
@@ -377,7 +390,13 @@ def _render_recalled_incidents(
                     )
                 if fix_text:
                     st.markdown(fix_heading)
-                    st.markdown(format_suggested_fix(fix_text))
+                    safe_preview, unsafe_flags = format_unsafe_historical_preview(fix_text)
+                    if unsafe_flags:
+                        st.warning(
+                            f"Security review required: this historical record contains unsafe "
+                            f"command(s) ({', '.join(unsafe_flags)}). Do not execute as a default fix."
+                        )
+                    st.markdown(safe_preview)
                 if not (err_text or cause_text or fix_text):
                     facts = mem.matched_facts or (mem.text,)
                     for fact in facts:

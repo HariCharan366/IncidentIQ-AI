@@ -755,3 +755,91 @@ def test_empty_input_and_corrupted_session_state_handled_cleanly():
     assert isinstance(at.session_state["submitted_feedback"], dict)
     at.button(key="analyze_btn").click().run()
     assert any("Please paste an error message before analyzing" in w.value for w in at.warning)
+
+
+def test_ui_labels_unsafe_historical_commands_explains_symptom_and_avoids_duplication():
+    from agent import IncidentResponseAgent as RealAgent
+    from types import SimpleNamespace
+
+    unsafe_sol = (
+        "1. Check Redis socket:\n```bash\nss -ltnp | grep 6379\n```\n"
+        "2. Disable security:\n```bash\nCONFIG SET protected-mode no\nfirewall-cmd --add-port=6379/tcp --permanent\n```"
+    )
+
+    class MixedUnsafeRedisStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-fail",
+                        text="INC-ADD52C6B failed on Redis ECONNREFUSED.",
+                        fact_type="world",
+                        context="resolution_feedback_unsuccessful",
+                        document_id="feedback-unsuccessful-1",
+                        outcome="unsuccessful",
+                        outcome_timestamp="2026-12-16T16:59:40Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                            "attempted_solution": unsafe_sol,
+                            "outcome": "unsuccessful",
+                            "outcome_timestamp": "2026-12-16T16:59:40Z",
+                        },
+                        semantic_score=0.79,
+                        keyword_score=2.5,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-ok",
+                        text="INC-ADD52C6B succeeded later.",
+                        fact_type="world",
+                        context="resolution_feedback_successful",
+                        document_id="feedback-successful-2",
+                        outcome="successful",
+                        outcome_timestamp="2026-12-16T17:17:24Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                            "attempted_solution": "1. Verify Redis service status:\n```bash\nsystemctl status redis\n```",
+                            "outcome": "successful",
+                            "outcome_timestamp": "2026-12-16T17:17:24Z",
+                        },
+                        semantic_score=0.81,
+                        keyword_score=2.0,
+                    ),
+                ],
+                None,
+            )
+
+    fake_json = (
+        '{"root_cause": "Hypothesized timeout reaching 127.0.0.1:6379; diagnostic confirmation required.", '
+        '"suggested_fix": "1. Read-only diagnostics:\\n```bash\\nsystemctl status redis\\nss -ltnp | grep 6379\\n```\\n\\n'
+        '2. Verify with ping after any change:\\n```bash\\nredis-cli -h 127.0.0.1 -p 6379 ping\\n```", '
+        '"ai_hypotheses": "Hypothesis: hung Redis process or packet drops.", '
+        '"unknown_information": "Diagnostic command outputs pending.", '
+        '"notes": "Related ECONNREFUSED history exists under INC-ADD52C6B."}'
+    )
+
+    class EchoFakeGroq:
+        def __init__(self, **kw):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **ckw: SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=fake_json))]
+                    )
+                )
+            )
+
+    real_agent = RealAgent(api_key="gsk_test", client_factory=lambda **kw: EchoFakeGroq(**kw))
+    at = _new_app(MixedUnsafeRedisStore(), real_agent).run()
+    at.text_area(key="error_input").set_value("Redis connection timeout while connecting to 127.0.0.1:6379").run()
+    at.button(key="analyze_btn").click().run()
+
+    assert len(at.exception) == 0
+    assert any("Security review required" in w.value for w in at.warning)
+    assert any("not an exact match" in c.value.lower() for c in at.caption)
+    all_md = "\n".join(m.value for m in at.markdown)
+    all_info = "\n".join(i.value for i in at.info)
+    assert "UNSAFE — DO NOT RUN BY DEFAULT" in all_md
+    assert "INC-ADD52C6B" in all_info
+    assert "```" not in all_info  # Stored facts & notes stay concise without repeated code blocks

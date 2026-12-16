@@ -354,9 +354,10 @@ _GENERIC_QUERY_TERMS = frozenset(
 )
 
 _FAILURE_MODE_TAXONOMY: dict[str, frozenset[str]] = {
-    "connectivity_refused": frozenset({"econnrefused", "refused", "6379"}),
+    "connectivity_refused": frozenset({"econnrefused", "refused"}),
     "connectivity_timeout": frozenset({"timeout", "timeouts", "timed", "deadline", "handshake", "unreachable", "socket", "reset"}),
-    "auth": frozenset({"401", "403", "unauthorized", "forbidden", "authentication", "password", "token", "jwt", "oauth", "pg_hba", "accessdenied", "immature"}),
+    "auth": frozenset({"401", "403", "unauthorized", "forbidden", "authentication", "password", "token", "jwt", "oauth", "pg_hba", "accessdenied", "immature", "signature", "webhook"}),
+    "cors_policy": frozenset({"cors", "preflight"}),
     "dns": frozenset({"dns", "coredns", "gaierror", "resolution", "nxdomain", "ndots"}),
     "ssl_tls": frozenset({"ssl", "tls", "certificate", "cert", "x509", "acme", "certbot"}),
     "pool_exhaustion": frozenset({"queuepool", "overflow", "pgbouncer", "pool"}),
@@ -452,13 +453,16 @@ def _has_disjoint_failure_mode(query: str, item: RecalledIncident) -> bool:
     return True
 
 
-def _mode_alignment_adjustment(query: str | None, item: RecalledIncident) -> float:
-    """Adjust ranking score based on failure-mode match (e.g. connectivity vs OOM)."""
+def classify_symptom_match(
+    query: str | None,
+    item: RecalledIncident,
+) -> str:
+    """Classify symptom alignment between query and recalled incident: exact, related_connectivity, different_mode, or general."""
     if not query:
-        return 0.0
+        return "general"
     q_modes = _extract_failure_modes(query)
     if not q_modes:
-        return 0.0
+        return "general"
 
     doc_err_and_text = " ".join(
         [
@@ -469,15 +473,58 @@ def _mode_alignment_adjustment(query: str | None, item: RecalledIncident) -> flo
     )
     d_modes = _extract_failure_modes(doc_err_and_text)
     if not d_modes:
-        return 0.0
-
+        return "general"
     if q_modes & d_modes:
-        # Exact failure subtype match (e.g. ECONNREFUSED on ECONNREFUSED, OOM on OOM)
-        return 0.06
+        return "exact"
     if (q_modes & _CONNECTIVITY_MODES) and (d_modes & _CONNECTIVITY_MODES):
-        # Cross-connectivity match (e.g. ECONNREFUSED for timeout) beats non-connectivity
-        return 0.04
-    return -0.08
+        return "related_connectivity"
+    return "different_mode"
+
+
+def describe_symptom_match(
+    query: str | None,
+    item: RecalledIncident,
+) -> str:
+    """Explain clearly why a non-exact historical match is still relevant or differs in symptom."""
+    rel = classify_symptom_match(query, item)
+    if rel == "related_connectivity":
+        q_modes = _extract_failure_modes(query or "")
+        doc_err_and_text = " ".join(
+            [
+                item.metadata.get("error", ""),
+                item.metadata.get("root_cause", ""),
+                item.text or "",
+            ]
+        )
+        d_modes = _extract_failure_modes(doc_err_and_text)
+        if "connectivity_timeout" in q_modes and "connectivity_refused" in d_modes:
+            return (
+                "Related connectivity symptom (not an exact match): historical record is for connection refused "
+                "(ECONNREFUSED), whereas the current error is a connection timeout (packets timing out, "
+                "network latency/drop, or hung daemon rather than an active port rejection)."
+            )
+        if "connectivity_refused" in q_modes and "connectivity_timeout" in d_modes:
+            return (
+                "Related connectivity symptom (not an exact match): historical record is for a connection timeout, "
+                "whereas the current error is connection refused (ECONNREFUSED — target port actively rejected the socket)."
+            )
+        return "Related connectivity symptom (not an exact match)."
+    if rel == "different_mode":
+        return "Same service domain, different failure symptom (not an exact match): lower relevance reference only."
+    return ""
+
+
+def _mode_alignment_adjustment(query: str | None, item: RecalledIncident) -> float:
+    """Adjust ranking score: boost exact symptoms and penalize related/different symptoms."""
+    rel = classify_symptom_match(query, item)
+    if rel == "exact":
+        return 0.08
+    if rel == "related_connectivity":
+        # Treat connection refused vs timeout as related connectivity, but penalize vs exact match
+        return -0.03
+    if rel == "different_mode":
+        return -0.12
+    return 0.0
 
 
 def _extract_specific_tokens(text: str) -> set[str]:
