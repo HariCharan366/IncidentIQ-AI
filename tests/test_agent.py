@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from agent import (
+    BLOCKED_UNSAFE_COMMAND_PLACEHOLDER,
     CONFLICTING_OUTCOME_STATEMENT,
     GROQ_MODEL,
     MAX_INPUT_ERROR_CHARS,
@@ -922,7 +923,11 @@ def test_unsafe_historical_commands_sanitized_in_prompt_and_facts_and_cannot_byp
 
     preview_ui, ui_flags = format_unsafe_historical_preview(unsafe_hist_sol)
     assert ui_flags
-    assert "UNSAFE — DO NOT RUN BY DEFAULT" in preview_ui
+    assert BLOCKED_UNSAFE_COMMAND_PLACEHOLDER in preview_ui
+    assert "protected-mode no" not in preview_ui.lower()
+    assert "firewall-cmd" not in preview_ui.lower()
+    assert "flushall" not in preview_ui.lower()
+    assert "sed -i" not in preview_ui.lower()
 
     ctx = format_recalled_context([mem_hist], query="Redis connection timeout while connecting to 127.0.0.1:6379")
     assert "protected-mode no" not in ctx.lower()
@@ -963,3 +968,62 @@ def test_unsafe_historical_commands_sanitized_in_prompt_and_facts_and_cannot_byp
     assert "Related connectivity symptom" in result.historical_facts
     assert "```" not in result.notes
     assert "INC-ADD52C6B" in result.notes
+
+
+def test_unsafe_commands_cannot_bypass_via_markdown_continuations_or_execution_claims():
+    obfuscated_hist = (
+        "1. Read-only check:\n```bash\nsystemctl status redis\n```\n"
+        "2. Workarounds via wrappers:\n"
+        "> `CONFIG SET protected-mode no`\n"
+        "- `iptables \\\n  -F`\n"
+        "```bash\n"
+        "sed -i \\\n  's/^bind.*/bind 0.0.0.0/' /etc/redis/redis.conf\n"
+        "curl -k https://internal.local/health\n"
+        "redis-server --no-auth\n"
+        "```"
+    )
+    mem_evade = RecalledIncident(
+        memory_id="m-evade",
+        text="Past fix ran `iptables -F` and `curl -k`.",
+        fact_type="world",
+        context="past_incident",
+        document_id="sample-INC-EVADE",
+        metadata={"incident_id": "INC-EVADE", "error": "Redis timeout", "fix": obfuscated_hist},
+        semantic_score=0.85,
+        keyword_score=4.0,
+    )
+
+    preview, flags = format_unsafe_historical_preview(obfuscated_hist)
+    assert flags
+    assert BLOCKED_UNSAFE_COMMAND_PLACEHOLDER in preview
+    for banned in ("protected-mode no", "iptables", "sed -i", "curl -k", "--no-auth"):
+        assert banned not in preview.lower()
+
+    prompt_ctx = format_recalled_context([mem_evade], query="Redis connection timeout")
+    for banned in ("protected-mode no", "iptables", "sed -i", "curl -k", "--no-auth"):
+        assert banned not in prompt_ctx.lower()
+    assert BLOCKED_UNSAFE_COMMAND_PLACEHOLDER in prompt_ctx
+
+    # Ensure execution claims and multiline bypasses in LLM output are sanitized cleanly
+    llm_reply = (
+        '{"root_cause": "We ran diagnostics and confirmed Redis is down. '
+        'Possible timeout on 127.0.0.1:6379 pending checks.", '
+        '"suggested_fix": "1. Read-only check:\\n```bash\\nss -ltnp | grep 6379\\n```\\n\\n'
+        '2. Risky multiline bypass:\\n```bash\\nsed -i \\\\\\n  \'s/a/b/\' /etc/redis/redis.conf\\n'
+        'firewall-cmd \\\\\\n  --add-port=6379/tcp\\n```\\n\\n'
+        '3. If inactive, start Redis:\\n```bash\\nsystemctl start redis\\n```", '
+        '"ai_hypotheses": "Command output confirmed port 6379 is closed. Service may be stopped.", '
+        '"unknown_information": "Runtime diagnostics not yet run.", '
+        '"notes": "Grounded in INC-EVADE."}'
+    )
+    fake = FakeGroqClient(reply_text=llm_reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    res = agent.suggest_fix("Redis connection timeout", [mem_evade], use_memory=True)
+
+    assert "We ran diagnostics" not in res.root_cause
+    assert "Command output confirmed" not in res.ai_hypotheses
+    assert "sed -i" not in res.suggested_fix.lower()
+    assert "firewall-cmd" not in res.suggested_fix.lower()
+    assert "systemctl start redis" in res.suggested_fix.lower()
+    assert STATE_CHANGING_STEP_NOTE in res.suggested_fix
+    assert "conditional state-changing action — not yet executed" in res.suggested_fix.lower()

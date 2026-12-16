@@ -8,8 +8,10 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from agent import (
+    CONFLICTING_OUTCOME_STATEMENT,
     GROQ_MODEL,
     MAX_INPUT_ERROR_CHARS,
+    UNKNOWN_FAILURE_REASON_STATEMENT,
     GroqAgentError,
     IncidentResponseAgent,
     IncidentSuggestion,
@@ -212,6 +214,39 @@ def _render_feedback_controls(
         )
 
 
+def _dedupe_text_paragraphs(text: str, *already_displayed: str) -> str:
+    """Avoid repeating identical conflict/unknown boilerplate paragraphs across UI boxes."""
+    if not text.strip():
+        return ""
+    prior = "\n".join(p for p in already_displayed if p)
+    kept: list[str] = []
+    for para in text.split("\n\n"):
+        cleaned = para.strip()
+        if not cleaned:
+            continue
+        if cleaned in (CONFLICTING_OUTCOME_STATEMENT, UNKNOWN_FAILURE_REASON_STATEMENT) and cleaned in prior:
+            continue
+        kept.append(cleaned)
+    return "\n\n".join(kept).strip()
+
+
+def _dedupe_facts_for_ui(facts_text: str, conflicting_banner_shown: bool, unknown_info: str) -> str:
+    """Keep concise stored facts clean without repeating long conflict/unknown trailers shown elsewhere."""
+    if not facts_text.strip():
+        return ""
+    kept_lines: list[str] = []
+    for raw_ln in facts_text.splitlines():
+        st = raw_ln.strip()
+        if not st:
+            continue
+        if conflicting_banner_shown and st.startswith("- Conflict Notice:"):
+            continue
+        if UNKNOWN_FAILURE_REASON_STATEMENT in unknown_info and st.startswith(f"- ") and UNKNOWN_FAILURE_REASON_STATEMENT in st:
+            st = st.replace(UNKNOWN_FAILURE_REASON_STATEMENT, "Failure reason: unknown (not recorded)")
+        kept_lines.append(st)
+    return "\n".join(kept_lines).strip()
+
+
 def _render_suggestion_card(
     title: str,
     suggestion: IncidentSuggestion,
@@ -235,9 +270,15 @@ def _render_suggestion_card(
     st.markdown(suggestion.root_cause)
     st.markdown("**Suggested Fix**")
     st.markdown(format_suggested_fix(suggestion.suggested_fix))
-    if suggestion.historical_facts:
+    has_conflict_banner = bool(recalled and detect_conflicting_incidents(group_recalled_incidents(recalled, query=clean_error)))
+    display_facts = _dedupe_facts_for_ui(
+        suggestion.historical_facts,
+        conflicting_banner_shown=has_conflict_banner,
+        unknown_info=suggestion.unknown_information,
+    )
+    if display_facts:
         st.markdown("**Explicitly Stored Facts**")
-        st.info(suggestion.historical_facts)
+        st.info(display_facts)
     if suggestion.unconfirmed_observations:
         st.markdown("**Unconfirmed Observations**")
         st.caption("Consolidated Hindsight observations (not independently verified)")
@@ -248,9 +289,14 @@ def _render_suggestion_card(
     if suggestion.unknown_information:
         st.markdown("**Unknown Information**")
         st.warning(suggestion.unknown_information)
-    if suggestion.notes:
+    display_notes = _dedupe_text_paragraphs(
+        suggestion.notes,
+        display_facts,
+        suggestion.unknown_information,
+    ) if hasattr(suggestion, "notes") else ""
+    if display_notes:
         st.markdown("**Notes / References**")
-        st.info(suggestion.notes)
+        st.info(display_notes)
     _render_feedback_controls(
         suggestion=suggestion,
         mode_key=mode_key,
@@ -299,20 +345,25 @@ def _render_recalled_incidents(
                     st.markdown(f"**{idx}. ⚠️ Conflicting Outcomes (Unverified)** — `{ref}`")
                     if symptom_note:
                         st.caption(symptom_note)
-                    st.caption(
-                        "Both successful and unsuccessful resolution feedback records exist for this incident; "
-                        "neither outcome is independently verified."
-                    )
+                    previews: list[tuple[str, list[str]]] = []
+                    incident_flags: list[str] = []
                     for att in attempts:
+                        p_text, p_flags = format_unsafe_historical_preview(att.solution) if att.solution else ("", [])
+                        previews.append((p_text, p_flags))
+                        for fl in p_flags:
+                            if fl not in incident_flags:
+                                incident_flags.append(fl)
+                    if incident_flags:
+                        st.warning(
+                            f"Security review required for `{ref}`: historical record contains unsafe "
+                            f"command(s) ({', '.join(incident_flags)}). Blocked commands are withheld from execution."
+                        )
+                    for att, (safe_preview, _) in zip(attempts, previews):
                         if att.outcome == "successful":
                             st.markdown("**✅ Successful Attempt (Conflicting Outcomes)**")
                             att_fix_heading = "**Recorded Successful Attempt (Not Verified — Conflicting Evidence)**"
                         elif att.outcome == "unsuccessful":
                             st.markdown("**❌ Unsuccessful Attempt (Conflicting Outcomes)**")
-                            st.warning(
-                                "This attempted solution previously failed to resolve a similar incident. "
-                                "Review why it failed before retrying."
-                            )
                             att_fix_heading = "**Unsuccessful Attempted Solution**"
                         else:
                             st.markdown("**Recorded Incident Attempt (outcome unconfirmed)**")
@@ -328,12 +379,6 @@ def _render_recalled_incidents(
                             st.markdown(f"**Failure Reason:** {reason_txt}")
                         if att.solution:
                             st.markdown(att_fix_heading)
-                            safe_preview, unsafe_flags = format_unsafe_historical_preview(att.solution)
-                            if unsafe_flags:
-                                st.warning(
-                                    f"Security review required: this historical record contains unsafe "
-                                    f"command(s) ({', '.join(unsafe_flags)}). Do not execute as a default fix."
-                                )
                             st.markdown(safe_preview)
                         att_meta: list[str] = []
                         if att.timestamp:

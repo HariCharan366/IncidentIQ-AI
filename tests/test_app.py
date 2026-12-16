@@ -840,6 +840,102 @@ def test_ui_labels_unsafe_historical_commands_explains_symptom_and_avoids_duplic
     assert any("not an exact match" in c.value.lower() for c in at.caption)
     all_md = "\n".join(m.value for m in at.markdown)
     all_info = "\n".join(i.value for i in at.info)
-    assert "UNSAFE — DO NOT RUN BY DEFAULT" in all_md
+    all_warnings = [w.value for w in at.warning]
+    assert "[BLOCKED UNSAFE COMMAND — SECURITY REVIEW REQUIRED]" in all_md
+    assert "protected-mode no" not in all_md.lower()
+    assert "firewall-cmd" not in all_md.lower()
     assert "INC-ADD52C6B" in all_info
     assert "```" not in all_info  # Stored facts & notes stay concise without repeated code blocks
+
+
+def test_ui_conflict_and_security_warnings_rendered_once_per_incident():
+    from agent import (
+        CONFLICTING_OUTCOME_STATEMENT,
+        UNKNOWN_FAILURE_REASON_STATEMENT,
+        IncidentResponseAgent as RealAgent,
+    )
+    from types import SimpleNamespace
+
+    class BothAttemptsUnsafeStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m1",
+                        text="INC-ADD52C6B failed.",
+                        fact_type="world",
+                        context="resolution_feedback_unsuccessful",
+                        document_id="fb-u1",
+                        outcome="unsuccessful",
+                        outcome_timestamp="2026-12-16T16:59:40Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis ECONNREFUSED",
+                            "attempted_solution": "1. Bad fix:\n```bash\nCONFIG SET protected-mode no\n```",
+                            "outcome": "unsuccessful",
+                            "outcome_timestamp": "2026-12-16T16:59:40Z",
+                        },
+                        semantic_score=0.80,
+                        keyword_score=3.0,
+                    ),
+                    RecalledIncident(
+                        memory_id="m2",
+                        text="INC-ADD52C6B succeeded.",
+                        fact_type="world",
+                        context="resolution_feedback_successful",
+                        document_id="fb-s2",
+                        outcome="successful",
+                        outcome_timestamp="2026-12-16T17:17:24Z",
+                        metadata={
+                            "incident_id": "INC-ADD52C6B",
+                            "error": "Redis ECONNREFUSED",
+                            "attempted_solution": "1. Status:\n```bash\nsystemctl status redis\n```\n2. Unsafe:\n```bash\nfirewall-cmd --add-port=6379/tcp\n```",
+                            "outcome": "successful",
+                            "outcome_timestamp": "2026-12-16T17:17:24Z",
+                        },
+                        semantic_score=0.82,
+                        keyword_score=2.5,
+                    ),
+                ],
+                None,
+            )
+
+    fake_json = (
+        '{"root_cause": "Hypothesized timeout.", '
+        '"suggested_fix": "1. Read-only check:\\n```bash\\nss -ltnp | grep 6379\\n```", '
+        '"ai_hypotheses": "Hypothesis: Redis socket unavailable.", '
+        '"unknown_information": "Runtime diagnostics pending.", '
+        '"notes": "Related ECONNREFUSED history under INC-ADD52C6B."}'
+    )
+
+    class EchoFake:
+        def __init__(self, **kw):
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **ckw: SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=fake_json))]
+                    )
+                )
+            )
+
+    agent = RealAgent(api_key="gsk_test", client_factory=lambda **kw: EchoFake(**kw))
+    at = _new_app(BothAttemptsUnsafeStore(), agent).run()
+    at.text_area(key="error_input").set_value("Redis connection timeout while connecting to 127.0.0.1:6379").run()
+    at.button(key="analyze_btn").click().run()
+
+    warnings = [w.value for w in at.warning]
+    conflict_banners = [w for w in warnings if "Conflicting historical outcomes detected" in w]
+    security_banners = [w for w in warnings if "Security review required for `INC-ADD52C6B`" in w]
+    assert len(conflict_banners) == 1
+    assert len(security_banners) == 1
+
+    # Conflicting and unknown boilerplate must not be duplicated into Notes / References or Facts
+    info_blocks = [i.value for i in at.info]
+    conflict_info_count = sum(1 for blk in info_blocks if CONFLICTING_OUTCOME_STATEMENT in blk)
+    unknown_info_in_facts = sum(1 for blk in info_blocks if UNKNOWN_FAILURE_REASON_STATEMENT in blk)
+    assert conflict_info_count == 0
+    assert unknown_info_in_facts == 0
+    all_md = "\n".join(m.value for m in at.markdown)
+    assert "protected-mode no" not in all_md.lower()
+    assert "firewall-cmd" not in all_md.lower()
+    assert "[BLOCKED UNSAFE COMMAND — SECURITY REVIEW REQUIRED]" in all_md

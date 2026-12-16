@@ -34,8 +34,10 @@ DEFAULT_INITIAL_BACKOFF_SECONDS = 0.5
 DEFAULT_MAX_BACKOFF_SECONDS = 15.0
 MAX_PROMPT_FIX_CHARS = 500
 MAX_INPUT_ERROR_CHARS = 8000
+BLOCKED_UNSAFE_COMMAND_PLACEHOLDER = "[BLOCKED UNSAFE COMMAND — SECURITY REVIEW REQUIRED]"
 STATE_CHANGING_STEP_NOTE = (
-    "Note (state-changing): Run ONLY after read-only diagnostics confirm the root cause; "
+    "Note (conditional state-changing action — not yet executed): Do NOT apply as an "
+    "evidence-backed fix until read-only diagnostics confirm this condition; "
     "verify impact and take a backup before running."
 )
 
@@ -958,7 +960,11 @@ _DESTRUCTIVE_CMD_RE = re.compile(
     r"|\bufw\s+disable\b"
     r"|\biptables\s+-F\b"
     r"|\bnft\s+flush\b"
+    r"|\bchmod\s+(?:0?777|a\+rwx)\b"
     r"|(?:curl|wget)[^\n]*(?:\s--insecure\b|\s-k\b)"
+    r"|--(?:no-auth|skip-auth|disable-auth|insecure)\b"
+    r"|ALLOW_ANONYMOUS\s*=\s*(?:['\"]?(?:yes|true|1)['\"]?)"
+    r"|requirepass\s+[\"']{2}"
     r"|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0\b"
     r"|verify\s*=\s*False\b"
     r"|ssl_verify\s*[:=]\s*false\b"
@@ -999,11 +1005,16 @@ _FIREWALL_EVIDENCE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _UNBACKED_CONFIG_EDIT_RE = re.compile(
-    r"(?:\bsed\s+-i\b|\btee\s+(?:-a\s+)?/etc/|>\s*/etc/)",
+    r"(?:\bsed\s+-i\b|\btee\s+(?:-a\s+)?/etc/|>{1,2}\s*/etc/)",
     flags=re.IGNORECASE,
 )
 _CONFIG_FILE_EVIDENCE_RE = re.compile(
     r"\b(?:redis\.conf|nginx\.conf|pg_hba\.conf|postgresql\.conf|gunicorn\.service|invalid\s+configuration)\b",
+    flags=re.IGNORECASE,
+)
+_EXECUTION_CLAIM_RE = re.compile(
+    r"\b(?:we\s+(?:ran|executed|tested)|i\s+(?:ran|executed|tested)|"
+    r"command\s+output\s+(?:confirmed|showed)|diagnostics\s+(?:have\s+)?(?:confirmed|showed|proved))\b",
     flags=re.IGNORECASE,
 )
 
@@ -1094,26 +1105,45 @@ def _has_security_change_evidence(
     )
 
 
+def _normalize_backslash_continuations(text: str) -> str:
+    """Join shell line continuations (`\\` + newline) so multi-line commands cannot evade checks."""
+    if not text or ("\\\n" not in text and "\\\r\n" not in text):
+        return text
+    return re.sub(r"\\\r?\n[ \t]*", " ", text)
+
+
+def _strip_markdown_wrappers(line: str) -> str:
+    """Strip Markdown list/quote prefixes and inline backticks for robust inspection."""
+    no_prefix = re.sub(r"^\s*(?:>+|\d+[.)]|[-*•])\s+", "", line).strip()
+    return no_prefix.replace("`", "").strip()
+
+
 def _classify_unsafe_line(line: str) -> str | None:
-    """Return a short reason label if an isolated command/prose line is security-unsafe."""
+    """Return a short reason label if a command/prose line weakens security or overwrites system state."""
     st = line.strip()
-    if not st or st.startswith("```"):
+    if not st or _FENCE_LINE_RE.match(st):
         return None
-    low = st.lower()
-    if _PROTECTED_MODE_CMD_RE.search(st) or (
-        ("protected-mode" in low or "protected mode" in low)
-        and any(w in low for w in ("no", "false", "off", "disable", "set ", "ensure "))
-    ):
-        return "disables Redis protected-mode"
-    if _FIREWALL_MUTATION_CMD_RE.search(st) or re.search(
-        r"\b(?:allow\s+port|open\s+port|disable\s+firewall|modify(?:ing)?\s+firewall|add\s+(?:a\s+)?firewall\s+rule)\b",
-        low,
-    ):
-        return "modifies or disables firewall rules"
-    if _DESTRUCTIVE_CMD_RE.search(st) or _DESTRUCTIVE_PROSE_RE.search(low):
-        if any(tok in low for tok in ("insecure", "verify=false", "ssl_verify", "tls", "auth", "trust", " -k")):
-            return "weakens TLS or authentication"
-        return "contains destructive shell/database command"
+    normalized = _strip_markdown_wrappers(st)
+    for candidate in (st, normalized):
+        if not candidate:
+            continue
+        low = candidate.lower()
+        if _PROTECTED_MODE_CMD_RE.search(candidate) or (
+            ("protected-mode" in low or "protected mode" in low)
+            and any(w in low for w in ("no", "false", "off", "disable", "set ", "ensure "))
+        ):
+            return "disables Redis protected-mode"
+        if _FIREWALL_MUTATION_CMD_RE.search(candidate) or re.search(
+            r"\b(?:allow\s+port|open\s+port|disable\s+firewall|flush\s+(?:iptables|firewall|nft)|modify(?:ing)?\s+firewall|add\s+(?:a\s+)?firewall\s+rule)\b",
+            low,
+        ):
+            return "modifies or disables firewall rules"
+        if _UNBACKED_CONFIG_EDIT_RE.search(candidate):
+            return "modifies system configuration in-place without verification"
+        if _DESTRUCTIVE_CMD_RE.search(candidate) or _DESTRUCTIVE_PROSE_RE.search(low):
+            if any(tok in low for tok in ("insecure", "verify=false", "ssl_verify", "tls", "auth", "trust", " -k", "anonymous", "requirepass")):
+                return "weakens TLS or authentication"
+            return "contains destructive shell/database command"
     return None
 
 
@@ -1121,9 +1151,10 @@ def detect_unsafe_historical_commands(text: str) -> list[str]:
     """Inspect historical solution text and return unique safety/security review reasons."""
     if not (text or "").strip():
         return []
+    joined = _normalize_backslash_continuations(text)
     reasons: list[str] = []
     seen: set[str] = set()
-    for raw_ln in text.splitlines():
+    for raw_ln in joined.splitlines():
         reason = _classify_unsafe_line(raw_ln)
         if reason and reason not in seen:
             seen.add(reason)
@@ -1132,18 +1163,19 @@ def detect_unsafe_historical_commands(text: str) -> list[str]:
 
 
 def sanitize_historical_solution(text: str) -> tuple[str, list[str]]:
-    """Strip unsafe commands from historical solution text before LLM prompting or concise summaries."""
+    """Replace unsafe commands in historical text with a non-executable placeholder before prompting or summarizing."""
     clean_input = (text or "").strip()
     if not clean_input:
         return "", []
-    reasons = detect_unsafe_historical_commands(clean_input)
+    joined = _normalize_backslash_continuations(clean_input)
+    reasons = detect_unsafe_historical_commands(joined)
     if not reasons:
         return clean_input, []
     safe_lines: list[str] = []
-    for raw_ln in clean_input.splitlines():
+    for raw_ln in joined.splitlines():
         if _classify_unsafe_line(raw_ln) is not None:
-            # Preserve surrounding safe prose prefix if a trailing clause disabled protected-mode
             low = raw_ln.lower()
+            preserved_prefix = ""
             if ("protected-mode" in low or "protected mode" in low) and not _FENCE_LINE_RE.match(raw_ln.strip()):
                 stripped_clause = re.sub(
                     r",?\s*(?:and\s+)?(?:that\s+|ensure\s+|set\s+|disable\s+)?`?protected[- ]mode(?:\s*(?:is\s+disabled|no|off|=?\s*no))?`?(?:\s+if\s+needed)?",
@@ -1152,49 +1184,95 @@ def sanitize_historical_solution(text: str) -> tuple[str, list[str]]:
                     flags=re.IGNORECASE,
                 ).strip(" ,:")
                 if stripped_clause and len(stripped_clause) >= 12 and not stripped_clause.endswith(":"):
-                    safe_lines.append(stripped_clause)
+                    preserved_prefix = f"{stripped_clause} "
+            replacement_line = f"{preserved_prefix}{BLOCKED_UNSAFE_COMMAND_PLACEHOLDER}".strip()
+            if not safe_lines or safe_lines[-1] != replacement_line:
+                safe_lines.append(replacement_line)
             continue
         safe_lines.append(raw_ln)
     sanitized = "\n".join(safe_lines).strip()
     if not sanitized:
-        sanitized = "[Unsafe historical steps omitted pending security review]"
+        sanitized = BLOCKED_UNSAFE_COMMAND_PLACEHOLDER
     return sanitized, reasons
 
 
 def format_unsafe_historical_preview(text: str) -> tuple[str, list[str]]:
-    """Annotate unsafe commands inside full historical record cards without deleting Hindsight history."""
+    """Render full safe historical steps while replacing unsafe commands with non-executable placeholders."""
     clean_input = (text or "").strip()
     if not clean_input:
         return "", []
-    reasons = detect_unsafe_historical_commands(clean_input)
+    joined = _normalize_backslash_continuations(clean_input)
+    reasons = detect_unsafe_historical_commands(joined)
     if not reasons:
         return format_suggested_fix(clean_input), []
-    formatted = format_suggested_fix(clean_input)
+
+    formatted = format_suggested_fix(joined)
     out_lines: list[str] = []
     in_fence = False
+    fence_open = ""
+    fence_indent = ""
+    fence_buf: list[str] = []
+    fence_has_safe = False
+    fence_has_blocked = False
+
+    def flush_preview_fence() -> None:
+        nonlocal fence_open, fence_indent, fence_buf, fence_has_safe, fence_has_blocked
+        if fence_has_safe:
+            out_lines.append(fence_open)
+            out_lines.extend(fence_buf)
+            out_lines.append(f"{fence_indent}```")
+        elif fence_has_blocked:
+            out_lines.append(f"{fence_indent}{BLOCKED_UNSAFE_COMMAND_PLACEHOLDER}")
+        fence_open = ""
+        fence_indent = ""
+        fence_buf = []
+        fence_has_safe = False
+        fence_has_blocked = False
+
     for raw_ln in formatted.splitlines():
         st = raw_ln.strip()
         f_match = _FENCE_LINE_RE.match(st)
         if f_match:
             if not in_fence:
                 in_fence = True
+                fence_open = raw_ln
+                fence_indent = raw_ln[: len(raw_ln) - len(raw_ln.lstrip())]
+                fence_buf = []
+                fence_has_safe = False
+                fence_has_blocked = False
             elif not f_match.group(1):
                 in_fence = False
-            out_lines.append(raw_ln)
+                flush_preview_fence()
+            else:
+                flush_preview_fence()
+                in_fence = True
+                fence_open = raw_ln
+                fence_indent = raw_ln[: len(raw_ln) - len(raw_ln.lstrip())]
             continue
+
         reason = _classify_unsafe_line(raw_ln)
+        if in_fence:
+            if reason is not None:
+                fence_has_blocked = True
+                placeholder = f"{fence_indent}{BLOCKED_UNSAFE_COMMAND_PLACEHOLDER}"
+                if not fence_buf or fence_buf[-1] != placeholder:
+                    fence_buf.append(placeholder)
+            else:
+                if st and not st.startswith("#"):
+                    fence_has_safe = True
+                fence_buf.append(raw_ln)
+            continue
+
         if reason is not None:
             indent = raw_ln[: len(raw_ln) - len(raw_ln.lstrip())]
-            if in_fence:
-                out_lines.append(
-                    f"{indent}# [UNSAFE — DO NOT RUN BY DEFAULT ({reason}); SECURITY REVIEW REQUIRED] {st}"
-                )
-            else:
-                out_lines.append(
-                    f"{indent}[Security review required — {reason}; historical command not shown as default action]"
-                )
+            placeholder = f"{indent}{BLOCKED_UNSAFE_COMMAND_PLACEHOLDER}"
+            if not out_lines or out_lines[-1] != placeholder:
+                out_lines.append(placeholder)
             continue
         out_lines.append(raw_ln)
+
+    if in_fence:
+        flush_preview_fence()
     return "\n".join(out_lines), reasons
 
 
@@ -1209,7 +1287,8 @@ def _sanitize_unverified_security_changes(
     allow_pm, allow_fw = _has_security_change_evidence(error_text, memories)
     allow_cfg_edit = bool(_CONFIG_FILE_EVIDENCE_RE.search(error_text or ""))
 
-    steps = _split_numbered_steps(suggested_fix)
+    normalized_input = _normalize_backslash_continuations(suggested_fix)
+    steps = _split_numbered_steps(normalized_input)
     cleaned_steps: list[str] = []
     modified = False
     for step in steps:
@@ -1388,6 +1467,7 @@ def _build_stored_facts_summary(
         attempts = get_outcome_attempts(mem)
         in_conflict = has_conflicting_outcomes(mem) or (ref in conflicting_ids)
         if in_conflict and len(attempts) > 1:
+            incident_flags: list[str] = []
             for att in attempts:
                 if att.outcome == "successful":
                     status = "Successful Attempt (Conflicting Outcomes Exist)"
@@ -1405,17 +1485,25 @@ def _build_stored_facts_summary(
                 if att.solution:
                     sol_sum, sol_flags = _summarize_concise_solution(att.solution)
                     bits.append(f"Recorded solution: {sol_sum}")
-                    if sol_flags:
-                        bits.append(f"[Security review required: {'; '.join(sol_flags)}]")
+                    for fl in sol_flags:
+                        if fl not in incident_flags:
+                            incident_flags.append(fl)
                 elif att.facts:
-                    fact_sum, _ = _summarize_concise_solution(att.facts[0])
+                    fact_sum, fact_flags = _summarize_concise_solution(att.facts[0])
                     bits.append(f"Fact: {fact_sum}")
+                    for fl in fact_flags:
+                        if fl not in incident_flags:
+                            incident_flags.append(fl)
                 if att.outcome == "unsuccessful":
                     if att.failure_reason.strip():
                         bits.append(f"Failure reason: {att.failure_reason.strip()}")
                     else:
-                        bits.append(UNKNOWN_FAILURE_REASON_STATEMENT)
+                        bits.append("Failure reason: unknown (not recorded)")
                 record_lines.append(" — ".join(bits))
+            if incident_flags:
+                record_lines.append(
+                    f"- `{ref}` [Security review required: {'; '.join(incident_flags)}]"
+                )
             continue
 
         outcome = get_incident_outcome(mem)
@@ -1480,6 +1568,22 @@ def _build_stored_facts_summary(
     return records_text, observations_text
 
 
+def _strip_unverified_execution_claims(text: str) -> str:
+    """Remove sentences claiming diagnostic commands were already executed on the current host."""
+    if not text.strip():
+        return ""
+    kept_lines: list[str] = []
+    for raw_ln in text.splitlines():
+        kept_sentences = [
+            s.strip()
+            for s in re.split(r"(?<=[.!?])\s+", raw_ln.strip())
+            if s.strip() and not _EXECUTION_CLAIM_RE.search(s)
+        ]
+        if kept_sentences:
+            kept_lines.append(" ".join(kept_sentences))
+    return "\n".join(kept_lines).strip()
+
+
 def _enforce_grounding(
     suggestion: IncidentSuggestion,
     memories: list[RecalledIncident],
@@ -1506,8 +1610,11 @@ def _enforce_grounding(
         )
         clean_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, [])
         clean_root, _ = _strip_hallucinated_incident_ids(clean_root, [], error_text)
+        clean_root = _strip_unverified_execution_claims(clean_root)
         clean_notes, _ = _strip_hallucinated_incident_ids(suggestion.notes, [], error_text)
+        clean_notes = _strip_unverified_execution_claims(_condense_concise_notes(clean_notes))
         clean_hyp, _ = _strip_hallucinated_incident_ids(ai_hypotheses, [], error_text)
+        clean_hyp = _strip_unverified_execution_claims(clean_hyp)
         return IncidentSuggestion(
             root_cause=clean_root or SAFE_FALLBACK_ROOT_CAUSE,
             suggested_fix=safe_fix,
@@ -1517,7 +1624,7 @@ def _enforce_grounding(
             recalled_count=suggestion.recalled_count,
             model=suggestion.model,
             historical_facts=historical_facts,
-            ai_hypotheses=clean_hyp or ai_hypotheses,
+            ai_hypotheses=clean_hyp or _strip_unverified_execution_claims(ai_hypotheses) or f"Hypothesized root cause: {SAFE_FALLBACK_ROOT_CAUSE}",
             unknown_information=unknown_info,
         )
 
@@ -1570,7 +1677,7 @@ def _enforce_grounding(
     cleaned_notes, notes_had_bad_id = _strip_hallucinated_incident_ids(
         cleaned_notes, grouped, error_text
     )
-    cleaned_notes = _condense_concise_notes(cleaned_notes)
+    cleaned_notes = _strip_unverified_execution_claims(_condense_concise_notes(cleaned_notes))
     notes_had_unsupported = notes_had_unsupported or notes_had_bad_id
     if should_strip_success_claims:
         cleaned_notes, removed_claim = _strip_unverified_success_claims(
@@ -1602,8 +1709,9 @@ def _enforce_grounding(
             cleaned_root,
             strip_observation_confirmations=has_observations,
         )
+    cleaned_root = _strip_unverified_execution_claims(cleaned_root)
     fallback_root, _ = _strip_hallucinated_incident_ids(suggestion.root_cause, grouped, error_text)
-    root_cause = cleaned_root or fallback_root or SAFE_FALLBACK_ROOT_CAUSE
+    root_cause = cleaned_root or _strip_unverified_execution_claims(fallback_root) or SAFE_FALLBACK_ROOT_CAUSE
 
     cleaned_hypotheses, _ = _strip_unsupported_historical_claims(
         suggestion.ai_hypotheses, grouped
@@ -1614,7 +1722,7 @@ def _enforce_grounding(
             cleaned_hypotheses,
             strip_observation_confirmations=has_observations,
         )
-    ai_hypotheses = cleaned_hypotheses or f"Hypothesized root cause: {root_cause}"
+    ai_hypotheses = _strip_unverified_execution_claims(cleaned_hypotheses) or f"Hypothesized root cause: {root_cause}"
 
     unknown_info = suggestion.unknown_information.strip()
     if has_conflict and has_observations and OBSERVATION_CONFLICT_STATEMENT not in unknown_info:
@@ -1853,13 +1961,15 @@ class IncidentResponseAgent:
             "6. Never claim a specific troubleshooting step caused failure unless stored evidence confirms it.\n"
             "7. Never claim a solution is guaranteed to work, and NEVER claim any root cause is confirmed "
             "without diagnostic evidence.\n"
-            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Always start with read-only diagnostics and evidence "
-            "collection before suggesting corrective changes. Use evidence from those diagnostic checks "
-            "as prerequisites ('Only if diagnostics show...') before any state-changing fix. NEVER suggest "
-            "configuration edits, service restarts, protected-mode changes (`protected-mode no`), firewall "
-            "modifications (`firewall-cmd`, `ufw`, `iptables`), disabling auth/TLS verification, flushing caches "
-            "(`FLUSHALL`/`FLUSHDB`), dropping databases/tables, or destructive shell commands without explicit "
-            "supporting evidence. End with safe read-only verification commands, and clearly label any state-changing step.\n"
+            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Clearly separate Read-Only Diagnostics from Conditional "
+            "Corrective Actions. Always start with read-only diagnostics and evidence collection first; "
+            "NEVER present any state-changing command as an evidence-backed fix until diagnostics confirm "
+            "the prerequisite condition ('Conditional action — only if Step 1/2 diagnostics confirm...'). "
+            "NEVER claim diagnostic commands were executed on the user's host. NEVER suggest configuration "
+            "edits, service restarts, protected-mode changes (`protected-mode no`), firewall modifications "
+            "(`firewall-cmd`, `ufw`, `iptables`), disabling auth/TLS verification, flushing caches (`FLUSHALL`/`FLUSHDB`), "
+            "dropping databases/tables, or destructive commands without explicit supporting evidence. "
+            "End with safe read-only verification commands.\n"
             "Respond ONLY with a single valid JSON object using ONLY these keys "
             "(do NOT repeat full historical records or code blocks inside notes — full records are shown separately):\n"
             '  "root_cause": concise unconfirmed AI-hypothesized root cause pending diagnostics,\n'
