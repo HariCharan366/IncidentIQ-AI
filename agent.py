@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -20,18 +23,73 @@ from hindsight_store import (
 )
 
 GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_MAX_RETRIES = 3
+MAX_ALLOWED_RETRIES = 5
+DEFAULT_INITIAL_BACKOFF_SECONDS = 0.5
+DEFAULT_MAX_BACKOFF_SECONDS = 15.0
+MAX_PROMPT_FIX_CHARS = 500
 
-_CLI_PREFIX_RE = re.compile(
-    r"^(?:\$\s+|(?:sudo|docker|kubectl|helm|terraform|systemctl|service|certbot|"
-    r"nginx|curl|psql|redis-cli|pip|python|py|uv|git|aws|gcloud|az|uvicorn|"
-    r"gunicorn|celery|npm|npx|export|set)\b)",
+SAFE_FALLBACK_ROOT_CAUSE = (
+    "Could not parse a structured AI root cause from the model response."
+)
+SAFE_FALLBACK_SUGGESTED_FIX = (
+    "1. Retry the analysis to generate a complete structured diagnosis.\n\n"
+    "2. Inspect recent service logs, credentials, and connectivity settings for the reported error.\n\n"
+    "3. Review any recalled historical incidents below as supporting reference before applying changes."
+)
+
+_SQL_STATEMENT_RE = re.compile(
+    r"^(?:"
+    r"SELECT\s+(?:\*|[a-zA-Z0-9_.\"*(]+.*\bFROM\b|\d+|current_|version\s*\()"
+    r"|SELECT\s+[^;]+;\s*$"
+    r"|INSERT\s+INTO\b"
+    r"|UPDATE\s+[a-zA-Z_\"][\w.\"]*\s+SET\b"
+    r"|DELETE\s+FROM\b"
+    r"|(?:CREATE|ALTER|DROP|TRUNCATE)\s+(?:OR\s+REPLACE\s+)?(?:TABLE|INDEX|UNIQUE\s+INDEX|VIEW|MATERIALIZED\s+VIEW|ROLE|USER|DATABASE|SCHEMA|EXTENSION|FUNCTION|TRIGGER|POLICY|SYSTEM)\b"
+    r"|EXPLAIN\s+(?:ANALYZE\b|BUFFERS\b|FORMAT\b|SELECT\b|INSERT\b|UPDATE\b|DELETE\b)"
+    r"|SHOW\s+(?:ALL|TABLES|DATABASES|SCHEMAS|VARIABLES|PROCESSLIST|LOCKS|GRANTS|SEARCH_PATH|TIMEZONE|SERVER_VERSION)\b"
+    r")",
     flags=re.IGNORECASE,
 )
-_SQL_PREFIX_RE = re.compile(
-    r"^(?:SELECT|ALTER|CREATE|UPDATE|DELETE|INSERT|EXPLAIN|SHOW)\b",
+_CLI_TOOL_RE = re.compile(
+    r"^(?:sudo|docker|kubectl|helm|terraform|systemctl|certbot|"
+    r"nginx|curl|psql|redis-cli|pip|python|python3|py|uv|git|aws|gcloud|az|"
+    r"uvicorn|gunicorn|celery|npm|npx|ss|iptables|firewall-cmd|sestatus|"
+    r"journalctl|openssl|nc|dig|nslookup)\b",
     flags=re.IGNORECASE,
 )
+_PROSE_AFTER_TOOL_RE = re.compile(
+    r"^\S+\s+(?:is|are|was|were|has|have|had|can|could|may|might|will|would|should|"
+    r"needs?|returned|crashed|failed|timed|exceeded|blocked|stopped|restarted|rejected|threw)\b",
+    flags=re.IGNORECASE,
+)
+_NUMBERED_STEP_PREFIX_RE = re.compile(r"^\s*\d+[.)]\s+")
 _STEP_PREFIX_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s+")
+_FENCE_LINE_RE = re.compile(r"^```([a-zA-Z0-9_+-]*)\s*$")
+
+
+def _is_sql_statement(text: str) -> bool:
+    s = text.strip()
+    return bool(s and _SQL_STATEMENT_RE.match(s))
+
+
+def _is_cli_command(text: str) -> bool:
+    s = text.strip()
+    if not s:
+        return False
+    if s.startswith("$ "):
+        return True
+    if re.match(r"^export\s+[A-Za-z_][A-Za-z0-9_]*=", s):
+        return True
+    if re.match(r"^set\s+(?:[-+][a-zA-Z]|-o\b|--\b)", s, flags=re.IGNORECASE):
+        return True
+    if re.match(r"^service\s+[a-zA-Z0-9_.-]+\s+(?:start|stop|restart|reload|status|enable|disable)\b", s, flags=re.IGNORECASE):
+        return True
+    if not _CLI_TOOL_RE.match(s):
+        return False
+    if _PROSE_AFTER_TOOL_RE.match(s):
+        return False
+    return True
 
 UNKNOWN_FAILURE_REASON_STATEMENT = (
     "The recorded feedback confirms that this attempt failed, "
@@ -72,7 +130,10 @@ _UNVERIFIED_SUCCESS_CLAIM_RE = re.compile(
     r"verified\s+(?:as\s+)?successful"
     r"|confirmed\s+(?:as\s+)?successful"
     r"|confirmed\s+working"
-    r"|proven\s+(?:steps|solution|fix|remediation|to\s+resolve|to\s+work)"
+    r"|confirmed\s+(?:incidents?|fix(?:es)?|solutions?|remediations?|records?|feedback)"
+    r"|(?:was|were)\s+(?:also\s+)?successful"
+    r"|successful\s+(?:mitigations?|approach(?:es)?|fix(?:es)?|solutions?|remediations?|actions?)"
+    r"|proven\s+(?:actions?|steps?|solutions?|fix(?:es)?|remediations?|to\s+resolve|to\s+work)"
     r"|verified\s+(?:solution|fix|steps)"
     r"|guaranteed\s+to\s+work"
     r")\b",
@@ -146,6 +207,14 @@ def format_unconfirmed_observation_text(text: str, has_conflict: bool = False) -
     return reframed
 
 
+def _condense_prompt_text(text: str, max_chars: int = MAX_PROMPT_FIX_CHARS) -> str:
+    """Keep long stored remediation blocks bounded so prompts do not exhaust token budgets."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[:max_chars].rstrip() + " ... [truncated for prompt brevity]"
+
+
 def _has_stored_failure_reason(mem: RecalledIncident) -> bool:
     return bool(mem.metadata.get("failure_reason", "").strip())
 
@@ -158,6 +227,7 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
 
     conflicting_ids = detect_conflicting_incidents(grouped)
     has_conflict = bool(conflicting_ids)
+    has_confirmed_feedback = False
     record_lines: list[str] = []
     observation_lines: list[str] = []
 
@@ -190,6 +260,7 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
             continue
 
         if outcome == "successful":
+            has_confirmed_feedback = True
             kind = "HISTORICAL OUTCOME: SUCCESSFUL"
             fix_label = (
                 "Previously Successful Attempt (CONFLICTING OUTCOMES EXIST - NOT VERIFIED)"
@@ -198,16 +269,17 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
             )
             cause_label = "Stored Root Cause"
         elif outcome == "unsuccessful":
+            has_confirmed_feedback = True
             kind = "HISTORICAL OUTCOME: UNSUCCESSFUL - FAILED TO RESOLVE"
             fix_label = "Failed Attempted Solution (DO NOT BLINDLY REPEAT)"
             cause_label = "Recorded Candidate Root Cause (unverified)"
         elif is_saved_fix_incident(mem):
-            kind = "USER-SAVED FIX"
-            fix_label = "Recorded Fix"
+            kind = "USER-SAVED FIX (OUTCOME UNCONFIRMED)"
+            fix_label = "Recorded Fix (outcome unconfirmed)"
             cause_label = "Stored Root Cause"
         else:
-            kind = "PAST INCIDENT"
-            fix_label = "Recorded Fix"
+            kind = "PAST INCIDENT (OUTCOME UNCONFIRMED)"
+            fix_label = "Recorded Fix (outcome unconfirmed)"
             cause_label = "Stored Root Cause"
 
         conflict_tag = " [CONFLICTING OUTCOME RECORDED]" if in_conflict else ""
@@ -229,7 +301,7 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
         if cause_val:
             parts.append(f"{cause_label}: {cause_val}")
         if fix_val:
-            parts.append(f"{fix_label}: {fix_val}")
+            parts.append(f"{fix_label}: {_condense_prompt_text(fix_val)}")
         if support_val:
             parts.append(f"Supporting Context: {support_val}")
         if outcome == "unsuccessful":
@@ -248,7 +320,12 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
 
     sections: list[str] = []
     if record_lines:
-        sections.append("=== CONFIRMED FEEDBACK & STORED INCIDENT RECORDS ===\n" + "\n\n".join(record_lines))
+        record_header = (
+            "=== CONFIRMED FEEDBACK & STORED INCIDENT RECORDS ===\n"
+            if has_confirmed_feedback
+            else "=== STORED INCIDENT RECORDS (OUTCOME UNCONFIRMED) ===\n"
+        )
+        sections.append(record_header + "\n\n".join(record_lines))
     if observation_lines:
         sections.append(
             "=== UNCONFIRMED HINDSIGHT OBSERVATIONS (NOT INDEPENDENTLY VERIFIED) ===\n"
@@ -259,10 +336,137 @@ def format_recalled_context(memories: list[RecalledIncident]) -> str:
 
 def _strip_json_fences(text: str) -> str:
     cleaned = text.strip()
-    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    fence_match = re.match(
+        r"^```(?:json)?\s*(.*?)\s*```$", cleaned, flags=re.DOTALL | re.IGNORECASE
+    )
     if fence_match:
         return fence_match.group(1).strip()
+    open_match = re.match(r"^```json\s*\n?", cleaned, flags=re.IGNORECASE)
+    if open_match:
+        cleaned = cleaned[open_match.end() :].strip()
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3].strip()
     return cleaned
+
+
+def _looks_like_json_payload(text: str) -> bool:
+    """Return True if text appears to be a JSON object/keyed payload rather than prose."""
+    stripped = _strip_json_fences(text).lstrip()
+    if stripped.startswith("{"):
+        return True
+    return bool(
+        re.search(
+            r'"(?:historical_facts|ai_hypotheses|unknown_information|root_cause|suggested_fix|notes)"\s*:',
+            stripped,
+        )
+    )
+
+
+def _recover_truncated_json_string(fragment: str) -> str:
+    """Best-effort decode of an unclosed JSON string literal at EOF without raw JSON framing."""
+    if not fragment.startswith('"'):
+        return ""
+    body = fragment[1:]
+    # Walk escape sequences so a trailing backslash does not corrupt decoding
+    chars: list[str] = []
+    idx = 0
+    while idx < len(body):
+        ch = body[idx]
+        if ch == '"':
+            break
+        if ch == "\\":
+            if idx + 1 >= len(body):
+                break
+            esc = body[idx + 1]
+            if esc == "u":
+                if idx + 6 <= len(body):
+                    chars.append(body[idx : idx + 6])
+                    idx += 6
+                    continue
+                break
+            chars.append(body[idx : idx + 2])
+            idx += 2
+            continue
+        chars.append(ch)
+        idx += 1
+    candidate = '"' + "".join(chars) + '"'
+    try:
+        decoded = json.loads(candidate)
+    except json.JSONDecodeError:
+        return ""
+    return decoded.strip() if isinstance(decoded, str) else ""
+
+
+def _extract_partial_json_fields(text: str) -> dict[str, Any] | None:
+    """Safely extract completed (and clean truncated string) top-level fields from broken JSON."""
+    start = text.find("{")
+    if start == -1:
+        return None
+    decoder = json.JSONDecoder()
+    pos = start + 1
+    length = len(text)
+    recovered: dict[str, Any] = {}
+
+    while pos < length:
+        while pos < length and text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= length or text[pos] == "}":
+            break
+        if text[pos] != '"':
+            break
+        try:
+            key, next_pos = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            break
+        if not isinstance(key, str):
+            break
+        pos = next_pos
+        while pos < length and text[pos] in " \t\r\n":
+            pos += 1
+        if pos >= length or text[pos] != ":":
+            break
+        pos += 1
+        while pos < length and text[pos] in " \t\r\n":
+            pos += 1
+        if pos >= length:
+            break
+        try:
+            value, next_val_pos = decoder.raw_decode(text, pos)
+            recovered[key] = value
+            pos = next_val_pos
+        except json.JSONDecodeError:
+            if text[pos] == '"':
+                partial_str = _recover_truncated_json_string(text[pos:])
+                if partial_str:
+                    recovered[key] = partial_str
+            break
+
+    return recovered or None
+
+
+def _parse_json_dict(cleaned: str) -> tuple[dict[str, Any] | None, bool]:
+    """Return (parsed_dict, was_recovered_from_broken_json)."""
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed, False
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed, False
+        except json.JSONDecodeError:
+            pass
+
+    partial = _extract_partial_json_fields(cleaned)
+    if partial:
+        return partial, True
+    return None, False
 
 
 def _unescape_text(text: str) -> str:
@@ -306,36 +510,106 @@ def _coerce_text(value: Any) -> str:
     return _unescape_text(str(value))
 
 
+def _strip_outer_markdown_fence(text: str) -> str:
+    """Remove outer ```markdown / ```md wrapper fences without disturbing inner code blocks."""
+    cleaned = text.strip()
+    for _ in range(3):
+        lines = cleaned.splitlines()
+        if not lines:
+            return ""
+        first_match = _FENCE_LINE_RE.match(lines[0].strip())
+        if not first_match:
+            break
+        lang = first_match.group(1).lower()
+        if lang not in {"", "markdown", "md", "text", "txt"}:
+            break
+        inner_lines = lines[1:]
+        if not lang:
+            # Keep bare ``` blocks unless the inside is clearly prose/numbered steps/nested fences
+            inner_preview = "\n".join(inner_lines)
+            if not (
+                _NUMBERED_STEP_PREFIX_RE.match(inner_preview.lstrip())
+                or "```" in inner_preview
+            ):
+                break
+        if inner_lines and inner_lines[-1].strip() == "```":
+            # Only drop trailing ``` if inner fence parity is even (it closes the outer wrapper)
+            fence_tags = [
+                ln.strip()
+                for ln in inner_lines[:-1]
+                if _FENCE_LINE_RE.match(ln.strip())
+            ]
+            # Wait: check whether inner lines already have balanced code fences
+            in_inner = False
+            for tag in fence_tags:
+                t_lang = _FENCE_LINE_RE.match(tag).group(1)  # type: ignore[union-attr]
+                if not in_inner:
+                    in_inner = True
+                elif not t_lang:
+                    in_inner = False
+            if not in_inner:
+                inner_lines = inner_lines[:-1]
+        cleaned = "\n".join(inner_lines).strip()
+    return cleaned
+
+
 def _infer_code_lang(snippet: str) -> str:
     s = snippet.strip()
     if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
         return "json"
-    if _SQL_PREFIX_RE.match(s):
+    if _is_sql_statement(s):
         return "sql"
-    if _CLI_PREFIX_RE.match(s):
+    if _is_cli_command(s):
         return "bash"
     return "bash"
 
 
 def _split_numbered_steps(text: str) -> list[str]:
     """Split a markdown/plain string into step blocks without breaking fenced code blocks."""
+    text = _strip_outer_markdown_fence(text)
+    if not text:
+        return []
     lines = text.splitlines()
+
+    # Check outside fences whether explicit numbered steps (1., 2., ...) exist;
+    # if so, keep sub-bullets (- item) nested inside their parent numbered step.
+    has_numbered_headers = False
+    in_fence_scan = False
+    for line in lines:
+        f_match = _FENCE_LINE_RE.match(line.strip())
+        if f_match:
+            tag_lang = f_match.group(1)
+            if not in_fence_scan:
+                in_fence_scan = True
+            elif not tag_lang:
+                in_fence_scan = False
+            continue
+        if not in_fence_scan and _NUMBERED_STEP_PREFIX_RE.match(line):
+            has_numbered_headers = True
+            break
+
+    header_re = _NUMBERED_STEP_PREFIX_RE if has_numbered_headers else _STEP_PREFIX_RE
     steps: list[str] = []
     current: list[str] = []
     in_fence = False
 
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        f_match = _FENCE_LINE_RE.match(stripped)
+        if f_match:
+            tag_lang = f_match.group(1)
+            if not in_fence:
+                in_fence = True
+            elif not tag_lang:
+                in_fence = False
             current.append(line)
             continue
-        if not in_fence and _STEP_PREFIX_RE.match(line):
+        if not in_fence and header_re.match(line):
             if current:
                 joined = "\n".join(current).strip()
                 if joined:
                     steps.append(joined)
-            current = [_STEP_PREFIX_RE.sub("", line, count=1).strip()]
+            current = [header_re.sub("", line, count=1).strip()]
         else:
             current.append(line)
 
@@ -352,12 +626,31 @@ def _split_numbered_steps(text: str) -> list[str]:
 
 
 def _format_step_body(step_text: str) -> list[str]:
-    """Format one step into prose lines and fenced code blocks for commands."""
+    """Format one step into prose lines and fenced code blocks without nested backticks."""
+    step_text = _strip_outer_markdown_fence(step_text)
     raw_lines = [ln.rstrip() for ln in step_text.splitlines()]
-    # Expand trailing ": `command`" into prose line + standalone command line
+
+    # Track whether we are inside an existing code fence BEFORE doing inline `: `cmd`` expansions
     expanded: list[str] = []
+    in_pre_fence = False
     for ln in raw_lines:
-        trailing_cmd = re.match(r"^(.*?:\s*)`([^`]+)`\s*$", ln.strip())
+        stripped = ln.strip()
+        f_match = _FENCE_LINE_RE.match(stripped)
+        if f_match:
+            tag_lang = f_match.group(1)
+            if tag_lang.lower() in {"markdown", "md", "text", "txt"} and not in_pre_fence:
+                # Skip stray ```markdown wrapper lines inside steps
+                continue
+            if not in_pre_fence:
+                in_pre_fence = True
+            elif not tag_lang:
+                in_pre_fence = False
+            expanded.append(ln)
+            continue
+        if in_pre_fence:
+            expanded.append(ln)
+            continue
+        trailing_cmd = re.match(r"^(.*?:\s*)`([^`]+)`\s*$", stripped)
         if trailing_cmd and (" " in trailing_cmd.group(2) or "-" in trailing_cmd.group(2) or "=" in trailing_cmd.group(2)):
             prefix = trailing_cmd.group(1).strip()
             cmd = trailing_cmd.group(2).strip()
@@ -372,6 +665,7 @@ def _format_step_body(step_text: str) -> list[str]:
     output: list[str] = []
     in_fence = False
     fence_indent = ""
+    fence_has_content = False
     pending_code: list[str] = []
 
     def flush_pending() -> None:
@@ -386,25 +680,54 @@ def _format_step_body(step_text: str) -> list[str]:
         output.append("```")
         pending_code = []
 
-    for ln in expanded:
+    for idx_line, ln in enumerate(expanded):
         stripped = ln.strip()
-        if stripped.startswith("```"):
+        f_match = _FENCE_LINE_RE.match(stripped)
+        if f_match:
             flush_pending()
+            tag_lang = f_match.group(1)
             if not in_fence:
+                if not tag_lang:
+                    # Only open an untagged ``` fence if a later closing ``` exists
+                    has_later_close = any(
+                        _FENCE_LINE_RE.match(future.strip()) and not _FENCE_LINE_RE.match(future.strip()).group(1)  # type: ignore[union-attr]
+                        for future in expanded[idx_line + 1 :]
+                    )
+                    if not has_later_close:
+                        continue
                 fence_indent = ln[: len(ln) - len(ln.lstrip())]
                 if output and output[-1] != "":
                     output.append("")
-            else:
+                output.append(stripped)
+                in_fence = True
+                fence_has_content = False
+            elif not tag_lang:
+                # Normal close
+                if output and output[-1].startswith("```") and not fence_has_content:
+                    output.pop()
+                else:
+                    output.append("```")
+                in_fence = False
                 fence_indent = ""
-            output.append(stripped)
-            in_fence = not in_fence
+                fence_has_content = False
+            else:
+                # Encountered a nested ```lang while already inside a fence:
+                # replace empty opener or close previous block cleanly first so blocks never nest.
+                if not fence_has_content and output and output[-1].startswith("```"):
+                    output[-1] = stripped
+                else:
+                    output.append("```")
+                    output.append("")
+                    output.append(stripped)
+                fence_indent = ln[: len(ln) - len(ln.lstrip())]
+                fence_has_content = False
             continue
 
         if in_fence:
-            if fence_indent and ln.startswith(fence_indent):
-                output.append(ln[len(fence_indent) :])
-            else:
-                output.append(ln)
+            inner = ln[len(fence_indent) :] if (fence_indent and ln.startswith(fence_indent)) else ln
+            if inner.strip():
+                fence_has_content = True
+            output.append(inner)
             continue
 
         standalone_bt = re.match(r"^`([^`]+)`$", stripped)
@@ -415,8 +738,8 @@ def _format_step_body(step_text: str) -> list[str]:
         is_cmd_line = bool(
             stripped
             and (
-                _CLI_PREFIX_RE.match(stripped)
-                or _SQL_PREFIX_RE.match(stripped)
+                _is_cli_command(stripped)
+                or _is_sql_statement(stripped)
                 or (stripped.startswith("{") and stripped.endswith("}"))
             )
         )
@@ -430,6 +753,12 @@ def _format_step_body(step_text: str) -> list[str]:
             output.append(stripped)
         elif output and output[-1] != "":
             output.append("")
+
+    if in_fence:
+        if output and output[-1].startswith("```") and not fence_has_content:
+            output.pop()
+        else:
+            output.append("```")
 
     flush_pending()
     while output and output[-1] == "":
@@ -649,6 +978,14 @@ def _enforce_grounding(
         get_incident_outcome(m) == "unsuccessful" and not _has_stored_failure_reason(m)
         for m in grouped
     )
+    has_unconflicted_success = any(
+        get_incident_outcome(m) == "successful"
+        and (m.metadata.get("incident_id") or m.document_id or m.memory_id) not in conflicting_ids
+        for m in grouped
+    )
+    should_strip_success_claims = (
+        has_conflict or has_observations or not has_unconflicted_success
+    )
 
     # Keep confirmed feedback/stored records strictly separated from unconfirmed observations
     historical_facts, unconfirmed_observations = _build_stored_facts_summary(grouped)
@@ -656,7 +993,7 @@ def _enforce_grounding(
     cleaned_notes, notes_had_unsupported = _strip_unsupported_historical_claims(
         suggestion.notes, grouped
     )
-    if has_conflict or has_observations:
+    if should_strip_success_claims:
         cleaned_notes, removed_claim = _strip_unverified_success_claims(
             cleaned_notes,
             strip_observation_confirmations=has_observations,
@@ -680,7 +1017,7 @@ def _enforce_grounding(
         )
 
     cleaned_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, grouped)
-    if has_conflict or has_observations:
+    if should_strip_success_claims:
         cleaned_root, _ = _strip_unverified_success_claims(
             cleaned_root,
             strip_observation_confirmations=has_observations,
@@ -690,7 +1027,7 @@ def _enforce_grounding(
     cleaned_hypotheses, _ = _strip_unsupported_historical_claims(
         suggestion.ai_hypotheses, grouped
     )
-    if has_conflict or has_observations:
+    if should_strip_success_claims:
         cleaned_hypotheses, _ = _strip_unverified_success_claims(
             cleaned_hypotheses,
             strip_observation_confirmations=has_observations,
@@ -743,34 +1080,65 @@ def _parse_suggestion_payload(
 ) -> IncidentSuggestion:
     cleaned = _strip_json_fences(raw_text)
     memories = list(recalled_memories or []) if used_memory else []
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            root_cause = _coerce_text(parsed.get("root_cause", ""))
-            raw_fix = parsed.get("suggested_fix")
-            if raw_fix is None:
-                raw_fix = parsed.get("fix")
+    parsed, was_partial = _parse_json_dict(cleaned)
+
+    if isinstance(parsed, dict):
+        root_cause = _coerce_text(parsed.get("root_cause", ""))
+        if _looks_like_json_payload(root_cause):
+            root_cause = ""
+
+        raw_fix = parsed.get("suggested_fix")
+        if raw_fix is None:
+            raw_fix = parsed.get("fix")
+        # Never let a dict/JSON string render raw JSON inside Suggested Fix
+        if isinstance(raw_fix, dict):
+            suggested_fix = ""
+        else:
             suggested_fix = format_suggested_fix(raw_fix)
-            notes = _coerce_text(parsed.get("notes") or parsed.get("reference") or "")
-            historical_facts = _coerce_text(parsed.get("historical_facts", ""))
-            ai_hypotheses = _coerce_text(parsed.get("ai_hypotheses", ""))
-            unknown_info = _coerce_text(parsed.get("unknown_information", ""))
-            if root_cause or suggested_fix:
-                base = IncidentSuggestion(
-                    root_cause=root_cause or "See suggested fix details.",
-                    suggested_fix=suggested_fix or format_suggested_fix(raw_text),
-                    notes=notes,
-                    raw_text=raw_text.strip(),
-                    used_memory=used_memory,
-                    recalled_count=recalled_count,
-                    model=model,
-                    historical_facts=historical_facts,
-                    ai_hypotheses=ai_hypotheses,
-                    unknown_information=unknown_info,
+            if _looks_like_json_payload(suggested_fix):
+                suggested_fix = ""
+
+        notes = _coerce_text(parsed.get("notes") or parsed.get("reference") or "")
+        historical_facts = _coerce_text(parsed.get("historical_facts", ""))
+        ai_hypotheses = _coerce_text(parsed.get("ai_hypotheses", ""))
+        unknown_info = _coerce_text(parsed.get("unknown_information", ""))
+
+        if root_cause or suggested_fix:
+            if not suggested_fix and was_partial:
+                suggested_fix = SAFE_FALLBACK_SUGGESTED_FIX
+            if not suggested_fix and not _looks_like_json_payload(raw_text):
+                suggested_fix = format_suggested_fix(raw_text)
+            if not suggested_fix:
+                suggested_fix = SAFE_FALLBACK_SUGGESTED_FIX
+            if was_partial and not notes:
+                notes = (
+                    "Note: Model output was partially truncated; recovered available structured diagnosis fields."
                 )
-                return _enforce_grounding(base, memories)
-    except json.JSONDecodeError:
-        pass
+            base = IncidentSuggestion(
+                root_cause=root_cause or SAFE_FALLBACK_ROOT_CAUSE,
+                suggested_fix=suggested_fix,
+                notes=notes,
+                raw_text=raw_text.strip(),
+                used_memory=used_memory,
+                recalled_count=recalled_count,
+                model=model,
+                historical_facts=historical_facts,
+                ai_hypotheses=ai_hypotheses,
+                unknown_information=unknown_info,
+            )
+            return _enforce_grounding(base, memories)
+
+    if _looks_like_json_payload(raw_text):
+        base = IncidentSuggestion(
+            root_cause=SAFE_FALLBACK_ROOT_CAUSE,
+            suggested_fix=SAFE_FALLBACK_SUGGESTED_FIX,
+            notes="Structured JSON parsing failed safely; raw JSON output was withheld from display.",
+            raw_text=raw_text.strip(),
+            used_memory=used_memory,
+            recalled_count=recalled_count,
+            model=model,
+        )
+        return _enforce_grounding(base, memories)
 
     base = IncidentSuggestion(
         root_cause="Could not isolate structured root cause; see full response below.",
@@ -784,14 +1152,56 @@ def _parse_suggestion_payload(
     return _enforce_grounding(base, memories)
 
 
-def _translate_groq_error(exc: Exception) -> GroqAgentError:
+def _is_rate_limit_error(exc: Exception) -> bool:
+    if isinstance(exc, groq.RateLimitError):
+        return True
+    return isinstance(exc, groq.APIStatusError) and getattr(exc, "status_code", None) == 429
+
+
+def _extract_retry_after_seconds(exc: Exception, max_wait: float) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+
+    raw_val: Any = None
+    if hasattr(headers, "get"):
+        raw_val = headers.get("retry-after") or headers.get("Retry-After")
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            retry_dt = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+        seconds = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, min(seconds, max_wait))
+
+
+def _translate_groq_error(
+    exc: Exception,
+    retries_exhausted: bool = False,
+    attempts: int = 1,
+) -> GroqAgentError:
     if isinstance(exc, GroqAgentError):
         return exc
     if isinstance(exc, groq.AuthenticationError):
         return GroqAgentError(
             "Groq authentication failed. Verify GROQ_API_KEY in your .env file."
         )
-    if isinstance(exc, groq.RateLimitError):
+    if _is_rate_limit_error(exc):
+        if retries_exhausted and attempts > 1:
+            return GroqAgentError(
+                f"Groq API rate limit reached after {attempts} attempts (retry limit reached). "
+                "Please wait a moment and try again."
+            )
         return GroqAgentError(
             "Groq API rate limit reached. Please wait a moment and try again."
         )
@@ -816,6 +1226,10 @@ class IncidentResponseAgent:
         api_key: str | None = None,
         model: str = GROQ_MODEL,
         client_factory: Callable[..., Any] = Groq,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        initial_backoff: float = DEFAULT_INITIAL_BACKOFF_SECONDS,
+        max_backoff: float = DEFAULT_MAX_BACKOFF_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         load_dotenv(override=False)
         resolved_key = (
@@ -824,6 +1238,10 @@ class IncidentResponseAgent:
         self.api_key = resolved_key
         self.model = model
         self._client_factory = client_factory
+        self.max_retries = max(0, min(int(max_retries), MAX_ALLOWED_RETRIES))
+        self.initial_backoff = max(0.0, float(initial_backoff))
+        self.max_backoff = max(self.initial_backoff, float(max_backoff))
+        self._sleep_fn = sleep_fn
 
     def _build_messages(
         self,
@@ -837,7 +1255,7 @@ class IncidentResponseAgent:
             "STRICT EVIDENCE & GROUNDING RULES:\n"
             "1. Never invent historical root causes, later discoveries, test results, or "
             "remediation outcomes that are not explicitly present in the retrieved Hindsight historical evidence.\n"
-            "2. Ground every historical statement strictly in the retrieved Hindsight records.\n"
+            "2. Ground every historical statement strictly in explicitly stored facts from retrieved Hindsight records.\n"
             "3. Clearly distinguish and separate: (a) confirmed feedback records, "
             "(b) unconfirmed Hindsight observations, (c) AI-generated hypotheses, "
             "and (d) unknown information.\n"
@@ -850,15 +1268,15 @@ class IncidentResponseAgent:
             f'"{UNKNOWN_FAILURE_REASON_STATEMENT}"\n'
             "6. Never claim a specific troubleshooting step caused failure unless stored evidence confirms it.\n"
             "7. Never claim a solution is guaranteed to work.\n"
-            "Respond ONLY with a valid JSON object using these keys:\n"
-            '  "historical_facts": strictly summarize ONLY explicitly stored facts from retrieved Hindsight records (or state none retrieved),\n'
+            "Respond ONLY with a single valid JSON object using ONLY these keys "
+            "(do NOT repeat full historical records — explicitly stored facts are displayed separately by the app):\n"
+            '  "root_cause": concise AI-hypothesized root cause for the current error,\n'
+            '  "suggested_fix": concise Markdown string formatted as a numbered list (1., 2., 3.) '
+            "with CLI commands, SQL, or config snippets inside fenced markdown code blocks (```bash ... ```). "
+            "Do NOT wrap the whole field inside an outer ```markdown code fence,\n"
             '  "ai_hypotheses": your AI-generated hypotheses for the current error (clearly framed as hypotheses),\n'
             '  "unknown_information": details missing/unknown from the records (including the exact unknown-failure statement above if applicable),\n'
-            '  "root_cause": concise AI-hypothesized root cause for the current error,\n'
-            '  "suggested_fix": Markdown string formatted as a numbered list (1., 2., 3.) '
-            "with CLI commands, SQL, or config snippets inside fenced markdown code blocks "
-            "(```bash ... ```),\n"
-            '  "notes": brief grounded summary citing matching incident IDs and outcomes without inventing details.'
+            '  "notes": brief grounded summary citing matching incident IDs and outcomes concisely.'
         )
 
         if use_memory:
@@ -873,11 +1291,16 @@ class IncidentResponseAgent:
                 "a previously unsuccessful solution. If the exact failure reason is not stored, "
                 f'explicitly state "{UNKNOWN_FAILURE_REASON_STATEMENT}" and do not invent a failure cause.\n'
                 "- If conflicting outcomes (both successful and unsuccessful) exist for the same "
-                "incident, NEVER claim the solution is verified as successful or proven; accurately "
-                "note the timestamps (`recorded_at`) of each outcome and explain what remains unverified.\n"
+                "incident, NEVER claim the solution is verified as successful or proven; compare "
+                "`recorded_at` timestamps chronologically (e.g., 16:59Z is earlier than 17:17Z) "
+                "and explain what remains unverified.\n"
                 "- Treat UNCONFIRMED HINDSIGHT OBSERVATIONS as unverified notes only: never say an "
                 "observation confirms or proves resolution. When conflicting feedback exists, explicitly "
                 "state that unconfirmed observations do not resolve the conflict.\n"
+                "- Treat [PAST INCIDENT] and [USER-SAVED FIX] records as unconfirmed reference history "
+                "(outcome unconfirmed): NEVER state their recorded fix 'was successful', is a "
+                "'proven solution', or is a 'confirmed incident' unless an unconflicted SUCCESSFUL "
+                "feedback record exists.\n"
                 "- Clearly separate confirmed feedback records, unconfirmed observations, "
                 "AI-generated hypotheses, and unknown information, and never claim any fix is guaranteed to work."
             )
@@ -900,7 +1323,7 @@ class IncidentResponseAgent:
         recalled_memories: list[RecalledIncident] | None = None,
         use_memory: bool = True,
     ) -> IncidentSuggestion:
-        """Ask Groq openai/gpt-oss-120b for a root cause and fix."""
+        """Ask Groq openai/gpt-oss-120b for a root cause and fix with bounded 429 retry."""
         clean_error = error_text.strip()
         if not clean_error:
             raise GroqAgentError("Please paste an error message before analyzing.")
@@ -916,17 +1339,32 @@ class IncidentResponseAgent:
             use_memory=use_memory,
         )
 
-        try:
-            client = self._client_factory(api_key=self.api_key)
-            completion = client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=0.2,
-                max_completion_tokens=1500,
-                reasoning_effort="low",
-            )
-        except Exception as exc:
-            raise _translate_groq_error(exc) from exc
+        client = self._client_factory(api_key=self.api_key)
+        completion = None
+        total_attempts = self.max_retries + 1
+        for attempt in range(total_attempts):
+            try:
+                completion = client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=0.2,
+                    max_completion_tokens=2200,
+                    reasoning_effort="low",
+                )
+                break
+            except Exception as exc:
+                if _is_rate_limit_error(exc) and attempt < self.max_retries:
+                    backoff = min(self.initial_backoff * (2**attempt), self.max_backoff)
+                    retry_after = _extract_retry_after_seconds(exc, self.max_backoff)
+                    delay = retry_after if retry_after is not None else backoff
+                    if delay > 0:
+                        self._sleep_fn(delay)
+                    continue
+                raise _translate_groq_error(
+                    exc,
+                    retries_exhausted=_is_rate_limit_error(exc) and self.max_retries > 0,
+                    attempts=attempt + 1,
+                ) from exc
 
         choices = getattr(completion, "choices", None) or []
         content = ""

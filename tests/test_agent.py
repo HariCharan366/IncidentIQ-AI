@@ -448,3 +448,248 @@ def test_unconfirmed_observation_is_reframed_and_separated_with_conflicting_feed
     assert "Verify port 6379 locally." in result.notes
     assert OBSERVATION_CONFLICT_STATEMENT in result.notes
     assert CONFLICTING_OUTCOME_STATEMENT in result.notes
+
+
+def test_scenario10_truncated_json_recovers_fields_and_never_displays_raw_json():
+    truncated_reply = (
+        '{\n'
+        '  "historical_facts": [{"incident_id": "INC-001"}],\n'
+        '  "ai_hypotheses": ["Hypothesis 1: Password mismatch for application_user.", "Hypothesis 2: Check pg_hba.conf."],\n'
+        '  "unknown_information": ["Exact PostgreSQL server logs are not provided."],\n'
+        '  "root_cause": "Most likely a mismatch between the password configured for application_user and PostgreSQL.",\n'
+        '  "suggested_fix": "1. Check role status:\\n\\n```sql\\nSELECT rolname, rolvaliduntil FROM pg_roles WHERE rolname=\'application_user\';\\n```\\n\\n2. Update application secret and restart.",\n'
+        '  "notes":'
+    )
+    fake = FakeGroqClient(reply_text=truncated_reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    result = agent.suggest_fix(
+        "PostgreSQL authentication failed for user application_user.",
+        [],
+        use_memory=False,
+    )
+
+    assert "mismatch" in result.root_cause
+    assert '"historical_facts"' not in result.suggested_fix
+    assert not result.suggested_fix.lstrip().startswith("1. {")
+    assert "1. Check role status:" in result.suggested_fix
+    assert "```sql" in result.suggested_fix
+    assert "SELECT rolname, rolvaliduntil" in result.suggested_fix
+    assert "2. Update application secret and restart." in result.suggested_fix
+    assert "Update application secret" in result.suggested_fix
+    assert "```sql\n   Update" not in result.suggested_fix
+
+
+def test_unrecoverable_malformed_json_returns_safe_fallback_without_raw_json():
+    broken_json = '{"historical_facts": ["unterminated broken object'
+    fake = FakeGroqClient(reply_text=broken_json)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    result = agent.suggest_fix("PostgreSQL auth error", [], use_memory=False)
+
+    assert "Could not parse a structured AI root cause" in result.root_cause
+    assert "Structured JSON parsing failed safely" in result.notes
+    assert '"historical_facts"' not in result.suggested_fix
+    assert "{" not in result.suggested_fix
+    assert result.suggested_fix.startswith("1. ")
+    assert "withheld" in result.notes.lower()
+
+
+def test_system_prompt_keeps_historical_facts_deterministic_and_condenses_long_fixes():
+    reply = '{"root_cause": "Test", "suggested_fix": "1. Do step", "ai_hypotheses": "Hypothesis", "unknown_information": "None", "notes": "Ref INC-001"}'
+    fake = FakeGroqClient(reply_text=reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    long_fix = "1. Step one\n" + ("echo very_long_command_block\n" * 60)
+    memories = [
+        RecalledIncident(
+            memory_id="m1",
+            text="PostgreSQL pool exhausted.",
+            fact_type="world",
+            document_id="sample-INC-001",
+            metadata={
+                "incident_id": "INC-001",
+                "error": "QueuePool limit",
+                "fix": long_fix,
+            },
+        )
+    ]
+
+    result = agent.suggest_fix("Pool exhausted", memories, use_memory=True)
+    system_msg = fake.calls[0]["messages"][0]["content"]
+    user_msg = fake.calls[0]["messages"][1]["content"]
+
+    assert "do NOT repeat full historical records" in system_msg
+    assert '[truncated for prompt brevity]' in user_msg
+    assert "INC-001" in result.historical_facts
+
+
+def test_groq_429_retries_with_exponential_backoff_and_retry_after():
+    req = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    resp_429_plain = httpx.Response(429, request=req)
+    resp_429_header = httpx.Response(429, headers={"Retry-After": "2.5"}, request=req)
+
+    # Sequence: plain 429 -> Retry-After 2.5 -> success
+    class SequenceGroqClient:
+        def __init__(self, outcomes):
+            self.outcomes = list(outcomes)
+            self.attempts = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            idx = self.attempts
+            self.attempts += 1
+            item = self.outcomes[idx]
+            if isinstance(item, Exception):
+                raise item
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=item))]
+            )
+
+    sleeps: list[float] = []
+    outcomes = [
+        groq.RateLimitError("Too many requests", response=resp_429_plain, body=None),
+        groq.RateLimitError("Still limited", response=resp_429_header, body=None),
+        '{"root_cause": "Recovered root", "suggested_fix": "1. Recovered fix", "notes": "OK"}',
+    ]
+    client = SequenceGroqClient(outcomes)
+    agent = IncidentResponseAgent(
+        api_key="gsk_test",
+        client_factory=lambda **kw: client,
+        max_retries=3,
+        initial_backoff=0.5,
+        max_backoff=10.0,
+        sleep_fn=sleeps.append,
+    )
+    res = agent.suggest_fix("Rate limited incident", [], use_memory=False)
+    assert client.attempts == 3
+    assert sleeps == [0.5, 2.5]
+    assert res.root_cause == "Recovered root"
+
+    # Bounded retry exhaustion raises clear error without unlimited retries
+    exhaust_sleeps: list[float] = []
+    always_429 = [
+        groq.RateLimitError("Too many requests", response=resp_429_plain, body=None)
+        for _ in range(10)
+    ]
+    failing_client = SequenceGroqClient(always_429)
+    bounded_agent = IncidentResponseAgent(
+        api_key="gsk_test",
+        client_factory=lambda **kw: failing_client,
+        max_retries=2,
+        initial_backoff=0.5,
+        max_backoff=10.0,
+        sleep_fn=exhaust_sleeps.append,
+    )
+    with pytest.raises(GroqAgentError, match="retry limit reached"):
+        bounded_agent.suggest_fix("Still failing", [], use_memory=False)
+    assert failing_client.attempts == 3
+    assert exhaust_sleeps == [0.5, 1.0]
+
+
+def test_format_suggested_fix_scenarios_2_3_4_5_7_prose_fences_and_languages():
+    # Scenario 2 & 4: Prose beginning with "Update" must NOT be fenced as SQL
+    s2 = (
+        "1. Verify Ingress:\n`kubectl get ingress -n prod`\n"
+        "2. Update the Ingress to allow HTTP access to the challenge path."
+    )
+    f2 = format_suggested_fix(s2)
+    assert "```sql" not in f2
+    assert "2. Update the Ingress to allow HTTP access to the challenge path." in f2
+    assert "```bash\n   kubectl get ingress -n prod\n   ```" in f2
+
+    s4_saved = "Update the certificate bundle and restart PaymentService"
+    f4 = format_suggested_fix(s4_saved)
+    assert "```sql" not in f4
+    assert f4 == "1. Update the certificate bundle and restart PaymentService"
+
+    # Scenario 7: Prose beginning with "Set" must NOT be fenced as Bash
+    s7_fix = "Set JVM heap (`-Xms/-Xmx`) to 50% of node RAM (max 31 GB), replace deep pagination with `search_after`."
+    f7 = format_suggested_fix(s7_fix)
+    assert "```bash" not in f7
+    assert "Set JVM heap" in f7
+
+    # Scenario 3 & 5: Outer ```markdown fence and nested ```yaml/```bash must not leave outer or nested backticks
+    s3_s5 = (
+        "```markdown\n"
+        "1. Inspect the pod's events and logs:\n"
+        "```bash\n"
+        "kubectl describe pod app-1\n"
+        "kubectl logs app-1 --previous\n"
+        "```\n"
+        "2. Check connection pool settings:\n"
+        "- Ensure `pool_size` is tuned.\n"
+        "- Add `pool_pre_ping=True`.\n"
+        "```python\n"
+        "def get_db():\n"
+        "    return SessionLocal()\n"
+        "```\n"
+        "3. Patch memory limit with YAML or kubectl:\n"
+        "```yaml\n"
+        "resources:\n"
+        "  limits:\n"
+        "    memory: \"2Gi\"\n"
+        "```bash\n"
+        "kubectl apply -f patch.yaml\n"
+        "```\n"
+        "```"
+    )
+    formatted = format_suggested_fix(s3_s5)
+    assert "```markdown" not in formatted
+    assert "1. Inspect the pod's events and logs:" in formatted
+    assert "2. Check connection pool settings:" in formatted
+    assert "   - Ensure `pool_size` is tuned." in formatted
+    assert "3. Patch memory limit with YAML or kubectl:" in formatted
+    assert "```python" in formatted
+    assert "```yaml" in formatted
+    assert "```bash" in formatted
+    # Verify code fences never nest (opening inside an open fence) and counts are balanced
+    fence_open = False
+    for ln in formatted.splitlines():
+        st = ln.strip()
+        if st.startswith("```"):
+            lang = st[3:].strip()
+            if not fence_open:
+                fence_open = True
+            else:
+                assert lang == "", f"Nested opening fence detected: {formatted}"
+                fence_open = False
+    assert not fence_open
+    assert format_suggested_fix(formatted) == formatted
+
+    # Legitimate SQL statements remain wrapped as ```sql
+    sql_steps = (
+        "1. Verify role expiry:\nSELECT rolname, rolvaliduntil FROM pg_roles WHERE rolname='application_user';\n"
+        "2. Update user record:\nUPDATE users SET active = true WHERE id = 42;"
+    )
+    f_sql = format_suggested_fix(sql_steps)
+    assert f_sql.count("```sql") == 2
+
+
+def test_unconfirmed_sample_incident_never_claims_verified_or_proven_success():
+    reply = (
+        '{"root_cause": "CoreDNS throttling due to ndots=5.", '
+        '"suggested_fix": "1. Lower ndots to 2.", '
+        '"ai_hypotheses": "Hypothesis: DNS timeouts come from CoreDNS CPU limits.", '
+        '"unknown_information": "Current pod spec unknown.", '
+        '"notes": "Confirmed incidents INC-010 and confirmed feedback showed successful mitigations were successful with proven actions. Check pod dnsConfig next."}'
+    )
+    fake = FakeGroqClient(reply_text=reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    memories = [
+        RecalledIncident(
+            memory_id="m-sample-10",
+            text="CoreDNS pods CPU-throttled due to ndots:5.",
+            fact_type="world",
+            context="past_incident",
+            document_id="sample-INC-010",
+            metadata={"incident_id": "INC-010", "fix": "Set ndots: 2"},
+        )
+    ]
+
+    result = agent.suggest_fix("Temporary failure in name resolution", memories, use_memory=True)
+    user_msg = fake.calls[0]["messages"][1]["content"]
+    assert "STORED INCIDENT RECORDS (OUTCOME UNCONFIRMED)" in user_msg
+    assert "confirmed incidents" not in result.notes.lower()
+    assert "confirmed feedback" not in result.notes.lower()
+    assert "was successful" not in result.notes.lower()
+    assert "successful mitigations" not in result.notes.lower()
+    assert "proven actions" not in result.notes.lower()
+    assert "Check pod dnsConfig next." in result.notes

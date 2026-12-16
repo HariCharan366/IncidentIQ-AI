@@ -188,12 +188,119 @@ def detect_conflicting_incidents(items: list[RecalledIncident]) -> set[str]:
     return conflicting
 
 
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_GENERIC_QUERY_TERMS = frozenset(
+    {
+        "an",
+        "and",
+        "app",
+        "application",
+        "are",
+        "at",
+        "be",
+        "been",
+        "before",
+        "by",
+        "check",
+        "client",
+        "connect",
+        "connecting",
+        "connection",
+        "could",
+        "data",
+        "due",
+        "during",
+        "error",
+        "errors",
+        "failed",
+        "failing",
+        "failure",
+        "failures",
+        "for",
+        "from",
+        "host",
+        "in",
+        "incident",
+        "incidents",
+        "into",
+        "is",
+        "issue",
+        "issues",
+        "local",
+        "node",
+        "not",
+        "occurred",
+        "of",
+        "on",
+        "or",
+        "problem",
+        "request",
+        "requests",
+        "response",
+        "server",
+        "service",
+        "status",
+        "still",
+        "system",
+        "that",
+        "the",
+        "this",
+        "to",
+        "unable",
+        "using",
+        "was",
+        "were",
+        "when",
+        "while",
+        "with",
+    }
+)
+
+
+def _extract_specific_tokens(text: str) -> set[str]:
+    """Extract normalized non-generic technical tokens for query-overlap verification."""
+    expanded = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", text or "")
+    tokens: set[str] = set()
+    for raw in _TOKEN_RE.findall(expanded.lower()):
+        if raw in _GENERIC_QUERY_TERMS:
+            continue
+        tokens.add(raw)
+        if len(raw) >= 5 and raw.endswith("s") and not raw.endswith("ss"):
+            singular = raw[:-1]
+            if singular not in _GENERIC_QUERY_TERMS:
+                tokens.add(singular)
+    return tokens
+
+
+def _count_specific_query_overlap(query: str, item: RecalledIncident) -> int:
+    """Count specific technical token overlaps between a query and a recalled memory."""
+    q_tokens = _extract_specific_tokens(query)
+    if not q_tokens:
+        return 1
+    doc_parts = [
+        item.text,
+        item.chunk_text or "",
+        item.metadata.get("error", ""),
+        item.metadata.get("root_cause", ""),
+        item.metadata.get("fix", ""),
+        item.metadata.get("attempted_solution", ""),
+        " ".join(item.entities),
+        " ".join(item.matched_facts),
+    ]
+    d_tokens = _extract_specific_tokens(" ".join(doc_parts))
+    return len(q_tokens.intersection(d_tokens))
+
+
 def _passes_relevance_thresholds(
     semantic_score: float | None,
     keyword_score: float | None,
     reranker_score: float | None = None,
+    *,
+    query: str | None = None,
+    item: RecalledIncident | None = None,
 ) -> bool:
-    """Return True when real retrieval scores indicate genuine query relevance."""
+    """Return True when real retrieval scores (and query alignment) indicate relevance."""
     if semantic_score is None and keyword_score is None and reranker_score is None:
         return True
     if reranker_score is not None and reranker_score >= MIN_RERANKER_SCORE:
@@ -201,31 +308,63 @@ def _passes_relevance_thresholds(
             return True
     if semantic_score is not None and semantic_score >= MIN_SEMANTIC_SCORE:
         return True
+
+    overlap: int | None = None
+    if query and item is not None:
+        overlap = _count_specific_query_overlap(query, item)
+
     if (
         semantic_score is not None
         and semantic_score >= COMBINED_SEMANTIC_FLOOR
         and (keyword_score or 0.0) >= COMBINED_KEYWORD_FLOOR
     ):
-        return True
+        if overlap is None:
+            return True
+        required_overlap = 1 if semantic_score >= 0.68 else 2
+        return overlap >= required_overlap
+
     if (keyword_score or 0.0) >= STRONG_KEYWORD_FLOOR:
         if semantic_score is None or semantic_score >= STRONG_KEYWORD_SEMANTIC_FLOOR:
-            return True
+            if overlap is None:
+                return True
+            return overlap >= 1
     return False
 
 
-def is_relevant_recalled_memory(item: RecalledIncident) -> bool:
-    """Safely filter low-relevance unconfirmed memories while preserving confirmed feedback."""
-    if get_incident_outcome(item) in VALID_OUTCOMES:
-        return True
+def is_relevant_recalled_memory(
+    item: RecalledIncident,
+    query: str | None = None,
+) -> bool:
+    """Apply consistent relevance filtering to all recalled memories, including confirmed feedback."""
     return _passes_relevance_thresholds(
         item.semantic_score,
         item.keyword_score,
         item.reranker_score,
+        query=query,
+        item=item,
     )
 
 
-def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledIncident]:
-    """Deduplicate Hindsight recall facts by incident/attempt, filter low-relevance noise, and prioritize outcomes."""
+def _bucket_relevance_score(bucket: dict[str, Any]) -> tuple[bool, float]:
+    """Compute a sortable composite relevance score for a grouped memory bucket."""
+    sem = bucket["semantic"]
+    kw = bucket["keyword"]
+    rerank = bucket["reranker"]
+    final = bucket["final"]
+    if rerank is not None or sem is not None or kw is not None:
+        base = rerank if rerank is not None else (sem or 0.0)
+        kw_bonus = 0.015 * min(kw or 0.0, 25.0)
+        return True, round(base + kw_bonus, 3)
+    if final is not None:
+        return True, round(final, 3)
+    return False, 0.0
+
+
+def group_recalled_incidents(
+    items: list[RecalledIncident],
+    query: str | None = None,
+) -> list[RecalledIncident]:
+    """Deduplicate Hindsight recall facts by incident/attempt, filter low-relevance noise, and rank by relevance."""
     if not items:
         return []
 
@@ -303,7 +442,7 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
             cur = bucket["reranker"]
             bucket["reranker"] = item.reranker_score if cur is None else max(cur, item.reranker_score)
 
-    grouped_entries: list[tuple[int, int, RecalledIncident]] = []
+    grouped_entries: list[tuple[tuple[int, float, int, int], RecalledIncident]] = []
     for bucket in buckets.values():
         first: RecalledIncident = bucket["first"]
         facts = tuple(bucket["facts"]) if bucket["facts"] else (first.text,)
@@ -327,24 +466,27 @@ def group_recalled_incidents(items: list[RecalledIncident]) -> list[RecalledInci
             final_score=bucket["final"],
             reranker_score=bucket["reranker"],
         )
-        if not is_relevant_recalled_memory(merged):
+        if not is_relevant_recalled_memory(merged, query=query):
             continue
 
-        is_relevant = _passes_relevance_thresholds(
-            bucket["semantic"], bucket["keyword"], bucket["reranker"]
-        )
-        if is_relevant and (outcome_val == "successful" or saved_val):
-            priority = 0
-        elif is_relevant and outcome_val == "unsuccessful":
-            priority = 1
-        elif outcome_val in VALID_OUTCOMES and not is_relevant:
-            priority = 3
+        if outcome_val == "successful" or saved_val:
+            tie_priority = 0
+        elif outcome_val == "unsuccessful":
+            tie_priority = 1
         else:
-            priority = 2
-        grouped_entries.append((priority, bucket["best_rank"], merged))
+            tie_priority = 2
 
-    grouped_entries.sort(key=lambda entry: (entry[0], entry[1]))
-    return [entry[2] for entry in grouped_entries]
+        has_score, rel_score = _bucket_relevance_score(bucket)
+        sort_key = (
+            0 if has_score else 1,
+            -rel_score,
+            tie_priority,
+            bucket["best_rank"],
+        )
+        grouped_entries.append((sort_key, merged))
+
+    grouped_entries.sort(key=lambda entry: entry[0])
+    return [entry[1] for entry in grouped_entries]
 
 
 def format_feedback_content(
@@ -659,7 +801,7 @@ class IncidentMemoryStore:
                     reranker_score=reranker_score,
                 )
             )
-        grouped = group_recalled_incidents(recalled)
+        grouped = group_recalled_incidents(recalled, query=query)
         return grouped[:limit] if limit > 0 else grouped, None
 
     def save_resolved_incident(

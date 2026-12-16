@@ -183,11 +183,15 @@ def _render_suggestion_card(
     )
 
 
-def _render_recalled_incidents(recalled: list[RecalledIncident], note: str | None) -> None:
+def _render_recalled_incidents(
+    recalled: list[RecalledIncident],
+    note: str | None,
+    query: str | None = None,
+) -> None:
     if note:
         st.info(note)
         return
-    grouped = group_recalled_incidents(recalled)
+    grouped = group_recalled_incidents(recalled, query=query)
     if not grouped:
         st.info("Hindsight did not return any matching past incidents for this error.")
         return
@@ -354,7 +358,11 @@ def main() -> None:
                 with st.spinner("Recalling similar incidents from Hindsight..."):
                     try:
                         recalled, recall_note = store.recall_similar_incidents(clean_error)
-                        recalled = group_recalled_incidents(recalled)
+                        recalled = group_recalled_incidents(recalled, query=clean_error)
+                        entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
+                        entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
+                        entry["recalled"] = recalled
+                        entry["recall_note"] = recall_note
                     except HindsightStoreError as exc:
                         recall_ok = False
                         st.error(str(exc))
@@ -369,6 +377,7 @@ def main() -> None:
                         )
                         entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
                         entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
+                        entry.pop("ai_error", None)
                         if use_memory:
                             entry["on"] = suggestion
                             entry["recalled"] = recalled
@@ -379,7 +388,10 @@ def main() -> None:
                         st.session_state["save_root_cause"] = suggestion.root_cause
                         st.session_state["save_fix"] = suggestion.suggested_fix
                     except GroqAgentError as exc:
-                        st.error(str(exc))
+                        entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
+                        entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
+                        entry["ai_error"] = str(exc)
+                        st.error(f"AI suggestions could not be generated: {exc}")
 
     current_entry = st.session_state["analysis_by_error"].get(clean_error, {})
     current_incident_id = current_entry.get("incident_id") or (
@@ -436,9 +448,15 @@ def main() -> None:
         )
 
     if "recalled" in current_entry or current_entry.get("recall_note"):
+        if current_entry.get("ai_error") and not on_suggestion:
+            st.info(
+                "AI suggestions could not be generated for this query, "
+                "but matching historical incidents recalled from Hindsight are still displayed below."
+            )
         _render_recalled_incidents(
             current_entry.get("recalled", []),
             current_entry.get("recall_note"),
+            query=clean_error,
         )
 
     st.divider()

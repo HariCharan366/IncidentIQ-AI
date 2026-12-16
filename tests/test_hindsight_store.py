@@ -223,20 +223,48 @@ def test_recall_groups_duplicate_incident_facts_and_prioritizes_saved_fixes():
     recalled, note = store.recall_similar_incidents("Redis OOM")
 
     assert note is None
-    # Unrelated low-relevance resolved-tf999 (semantic=0.35, keyword=None) is filtered out
+    # Relevance takes precedence over saved-fix priority (sample-INC-002 0.89/12.0 > resolved-abc123 0.85/10.0),
+    # and unrelated low-relevance resolved-tf999 (semantic=0.35, keyword=None) is filtered out.
     assert len(recalled) == 2
     assert [r.document_id for r in recalled] == [
-        "resolved-abc123",
         "sample-INC-002",
+        "resolved-abc123",
     ]
-    assert recalled[0].is_saved_fix is True
+    assert recalled[1].is_saved_fix is True
     assert len(recalled[0].matched_facts) == 2
     assert len(recalled[1].matched_facts) == 2
     # Idempotency check
     assert [r.document_id for r in group_recalled_incidents(recalled)] == [
-        "resolved-abc123",
         "sample-INC-002",
+        "resolved-abc123",
     ]
+
+    # When relevance scores tie, saved fixes still sort first as a tiebreaker
+    tied = group_recalled_incidents(
+        [
+            RecalledIncident(
+                memory_id="s-tie",
+                text="Past sample equal score",
+                fact_type="world",
+                document_id="sample-INC-002",
+                metadata={"incident_id": "INC-002", "fix": "Add TTL"},
+                semantic_score=0.85,
+                keyword_score=10.0,
+            ),
+            RecalledIncident(
+                memory_id="r-tie",
+                text="Saved fix equal score",
+                fact_type="world",
+                context="resolved_incident",
+                document_id="resolved-tie",
+                metadata={"incident_id": "resolved-tie", "source": "user_resolved", "fix": "Use SETEX"},
+                semantic_score=0.85,
+                keyword_score=10.0,
+            ),
+        ],
+        query="Redis OOM",
+    )
+    assert [r.document_id for r in tied] == ["resolved-tie", "sample-INC-002"]
 
 
 def test_recall_handles_uninitialized_bank_404_gracefully():
@@ -577,7 +605,64 @@ def test_relevance_filtering_keeps_relevant_observations_without_document_id():
     assert [r.memory_id for r in kept] == ["obs-high-sem", "obs-combined"]
 
 
-def test_relevance_filtering_preserves_confirmed_feedback_and_conflicting_outcomes():
+def test_relevance_filtering_drops_unrelated_confirmed_feedback_and_avoids_false_conflicts():
+    queries_and_scores = [
+        ("ssl.SSLCertVerificationError: certificate has expired", "sample-INC-005", "SSL cert expired", 0.58, None, 0.60, None),
+        ("Database connection timeout: could not connect to PostgreSQL server.", "sample-INC-001", "PostgreSQL QueuePool timeout", 0.669, 1.29, 0.58, None),
+        ("Temporary failure in name resolution while connecting to the application server.", "sample-INC-010", "CoreDNS intermittent socket.gaierror Name or service not known", 0.646, 4.34, 0.630, 1.71),
+        ("401 Unauthorized: invalid or expired access token.", "sample-INC-009", "CORS middleware HTTP 401", 0.604, None, 0.583, None),
+        ("CrashLoopBackOff: container repeatedly exits after starting.", "sample-INC-003", "Kubernetes Pod container OOMKilled", 0.651, 1.14, 0.603, None),
+    ]
+    for query_text, expected_doc, expected_body, fail_sem, fail_kw, ok_sem, ok_kw in queries_and_scores:
+        fake = FakeHindsightClient()
+        fake.next_recall_response = SimpleNamespace(
+            results=[
+                SimpleNamespace(
+                    id="fb-fail",
+                    text="Incident INC-ADD52C6B occurred due to Redis connection failed ECONNREFUSED 127.0.0.1:6379.",
+                    type="world",
+                    context="resolution_feedback_unsuccessful",
+                    document_id="feedback-unsuccessful-1",
+                    metadata={
+                        "incident_id": "INC-ADD52C6B",
+                        "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                        "outcome": "unsuccessful",
+                    },
+                    scores=SimpleNamespace(semantic=fail_sem, keyword=fail_kw, final=0.95),
+                ),
+                SimpleNamespace(
+                    id="fb-ok",
+                    text="Successful attempt on INC-ADD52C6B bound Redis 127.0.0.1:6379.",
+                    type="experience",
+                    context="resolution_feedback_successful",
+                    document_id="feedback-successful-2",
+                    metadata={
+                        "incident_id": "INC-ADD52C6B",
+                        "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                        "outcome": "successful",
+                    },
+                    scores=SimpleNamespace(semantic=ok_sem, keyword=ok_kw, final=0.92),
+                ),
+                SimpleNamespace(
+                    id="sample-match",
+                    text=expected_body,
+                    type="world",
+                    context="past_incident",
+                    document_id=expected_doc,
+                    metadata={"incident_id": expected_doc.replace("sample-", ""), "fix": "Relevant remediation"},
+                    scores=SimpleNamespace(semantic=0.72, keyword=8.0, final=0.90),
+                ),
+            ],
+            chunks={},
+        )
+        store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+        recalled, _ = store.recall_similar_incidents(query_text)
+
+        assert [r.document_id for r in recalled] == [expected_doc]
+        assert detect_conflicting_incidents(recalled) == set()
+
+
+def test_relevance_filtering_preserves_relevant_confirmed_feedback_and_conflicting_outcomes():
     fake = FakeHindsightClient()
     fake.next_recall_response = SimpleNamespace(
         results=[
@@ -591,42 +676,77 @@ def test_relevance_filtering_preserves_confirmed_feedback_and_conflicting_outcom
             ),
             SimpleNamespace(
                 id="fb-fail",
-                text="Unsuccessful attempt on INC-ADD52C6B.",
+                text="Unsuccessful attempt on INC-ADD52C6B for Redis ECONNREFUSED.",
                 type="world",
                 context="resolution_feedback_unsuccessful",
                 document_id="feedback-unsuccessful-1",
-                metadata={"incident_id": "INC-ADD52C6B", "outcome": "unsuccessful"},
-                scores=SimpleNamespace(semantic=0.58, keyword=None, final=0.90),
+                metadata={
+                    "incident_id": "INC-ADD52C6B",
+                    "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                    "outcome": "unsuccessful",
+                },
+                scores=SimpleNamespace(semantic=0.87, keyword=8.6, final=0.90),
             ),
             SimpleNamespace(
                 id="fb-ok",
-                text="Successful attempt on INC-ADD52C6B.",
-                type="world",
+                text="Successful attempt on INC-ADD52C6B for Redis ECONNREFUSED.",
+                type="experience",
                 context="resolution_feedback_successful",
                 document_id="feedback-successful-2",
-                metadata={"incident_id": "INC-ADD52C6B", "outcome": "successful"},
-                scores=SimpleNamespace(semantic=0.60, keyword=None, final=0.88),
+                metadata={
+                    "incident_id": "INC-ADD52C6B",
+                    "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                    "outcome": "successful",
+                },
+                scores=SimpleNamespace(semantic=0.90, keyword=5.1, final=0.88),
             ),
             SimpleNamespace(
-                id="sample-match",
-                text="SSL cert expired match.",
+                id="sample-inc2",
+                text="Redis TTL noeviction OOM.",
                 type="world",
                 context="past_incident",
-                document_id="sample-INC-005",
-                metadata={"incident_id": "INC-005", "fix": "Renew cert"},
-                scores=SimpleNamespace(semantic=0.87, keyword=19.0, final=0.96),
+                document_id="sample-INC-002",
+                metadata={"incident_id": "INC-002", "fix": "Add TTL"},
+                scores=SimpleNamespace(semantic=0.69, keyword=4.8, final=0.80),
             ),
         ],
         chunks={},
     )
     store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
-    recalled, _ = store.recall_similar_incidents("SSL certificate expired")
+    recalled, _ = store.recall_similar_incidents("Redis connection failed: ECONNREFUSED 127.0.0.1:6379")
 
-    # Noise observation dropped; sample match stays #1 ahead of low-score feedback;
-    # both confirmed feedback records are preserved and kept separate.
+    # Noise observation dropped; relevant confirmed feedback records stay #1/#2 ahead of INC-002,
+    # remain separate, and conflict detection triggers on relevant query.
     assert [r.document_id for r in recalled] == [
-        "sample-INC-005",
         "feedback-unsuccessful-1",
         "feedback-successful-2",
+        "sample-INC-002",
     ]
     assert detect_conflicting_incidents(recalled) == {"INC-ADD52C6B"}
+
+
+def test_relevance_ranking_outranks_unconfirmed_saved_fix_when_clearly_more_relevant():
+    items = [
+        RecalledIncident(
+            memory_id="saved-low",
+            text="PaymentService ERR-PX77 timeout after cert rotation",
+            fact_type="world",
+            context="resolved_incident",
+            document_id="resolved-6a0918dd32cd",
+            metadata={"incident_id": "resolved-6a0918dd32cd", "source": "user_resolved", "fix": "Update certs"},
+            semantic_score=0.723,
+            keyword_score=1.82,
+        ),
+        RecalledIncident(
+            memory_id="sample-high",
+            text="Nginx 502 Bad Gateway upstream timeout",
+            fact_type="world",
+            context="past_incident",
+            document_id="sample-INC-004",
+            metadata={"incident_id": "INC-004", "fix": "Increase Gunicorn timeout"},
+            semantic_score=0.786,
+            keyword_score=21.25,
+        ),
+    ]
+    ranked = group_recalled_incidents(items, query="502 Bad Gateway: upstream server returned an invalid response.")
+    assert [r.document_id for r in ranked] == ["sample-INC-004", "resolved-6a0918dd32cd"]

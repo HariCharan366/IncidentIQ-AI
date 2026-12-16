@@ -75,7 +75,7 @@ class StubMemoryStore:
                         "fix": "redis-cli CONFIG SET maxmemory-policy allkeys-lru",
                     },
                     is_saved_fix=True,
-                    semantic_score=0.86,
+                    semantic_score=0.88,
                 ),
             ],
             None,
@@ -482,3 +482,104 @@ def test_failed_api_calls_display_errors_cleanly():
     at.text_area(key="save_fix").set_value("Fix").run()
     at.button(key="save_fix_btn").click().run()
     assert any("saving resolved incident" in e.value for e in at.error)
+
+
+def test_recalled_incidents_preserved_and_displayed_when_groq_fails():
+    class DiskSpaceStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-disk",
+                        text="Incident INC-015 occurred due to no space left on device in /var/lib/docker.",
+                        fact_type="world",
+                        context="past_incident",
+                        document_id="sample-INC-015",
+                        metadata={
+                            "incident_id": "INC-015",
+                            "error": "write /var/lib/docker/overlay2/diff: no space left on device",
+                            "root_cause": "Unrotated logs and Docker build cache filled volume.",
+                            "fix": "docker system prune -af --volumes",
+                        },
+                        semantic_score=0.715,
+                        keyword_score=16.39,
+                    )
+                ],
+                None,
+            )
+
+    class RateLimitedAgent(StubAgent):
+        def suggest_fix(self, error_text, recalled_memories=None, use_memory=True):
+            raise GroqAgentError(
+                "Groq API rate limit reached after 4 attempts (retry limit reached). Please wait a moment and try again."
+            )
+
+    err = "No space left on device while writing application logs."
+    store = DiskSpaceStore()
+    agent = RateLimitedAgent()
+    at = _new_app(store, agent).run()
+
+    at.text_area(key="error_input").set_value(err).run()
+    at.button(key="analyze_btn").click().run()
+
+    assert any(
+        "AI suggestions could not be generated" in e.value and "rate limit" in e.value
+        for e in at.error
+    )
+    assert any("AI suggestions could not be generated" in i.value for i in at.info)
+    assert len(at.expander) == 1
+    assert at.expander[0].label == "Recalled Similar Incidents (1)"
+    md_values = "\n".join(m.value for m in at.markdown)
+    assert "INC-015" in md_values
+    assert "docker system prune -af --volumes" in md_values
+    assert len(at.session_state["analysis_by_error"][err]["recalled"]) == 1
+
+
+def test_relevance_outranks_saved_fix_in_recalled_ui():
+    class MixedRelevanceStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-saved",
+                        text="PaymentService ERR-PX77 timeout after cert rotation",
+                        fact_type="world",
+                        context="resolved_incident",
+                        document_id="resolved-6a0918dd32cd",
+                        metadata={
+                            "incident_id": "resolved-6a0918dd32cd",
+                            "source": "user_resolved",
+                            "error": "PaymentService ERR-PX77 handshake failed",
+                            "fix": "Update the certificate bundle and restart PaymentService",
+                        },
+                        semantic_score=0.723,
+                        keyword_score=1.82,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-exact",
+                        text="Nginx 502 Bad Gateway upstream closed connection",
+                        fact_type="world",
+                        context="past_incident",
+                        document_id="sample-INC-004",
+                        metadata={
+                            "incident_id": "INC-004",
+                            "error": "502 Bad Gateway",
+                            "fix": "Increase Gunicorn timeout",
+                        },
+                        semantic_score=0.786,
+                        keyword_score=21.25,
+                    ),
+                ],
+                None,
+            )
+
+    at = _new_app(MixedRelevanceStore(), StubAgent()).run()
+    at.text_area(key="error_input").set_value("502 Bad Gateway: upstream server returned an invalid response.").run()
+    at.button(key="analyze_btn").click().run()
+
+    md_values = [m.value for m in at.markdown]
+    exact_idx = next(i for i, v in enumerate(md_values) if "**1. Past Incident**" in v and "INC-004" in v)
+    saved_idx = next(i for i, v in enumerate(md_values) if "**2. 🆕 Newly Saved Fix**" in v and "resolved-6a0918dd32cd" in v)
+    assert exact_idx < saved_idx
