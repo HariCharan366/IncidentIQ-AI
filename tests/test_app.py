@@ -939,3 +939,116 @@ def test_ui_conflict_and_security_warnings_rendered_once_per_incident():
     assert "protected-mode no" not in all_md.lower()
     assert "firewall-cmd" not in all_md.lower()
     assert "[BLOCKED UNSAFE COMMAND — SECURITY REVIEW REQUIRED]" in all_md
+
+
+def test_memory_on_off_on_isolation_eliminates_stale_recalled_incidents():
+    class AuthRecallStore(StubMemoryStore):
+        def recall_similar_incidents(self, error_text, budget="mid", max_tokens=2048, limit=8):
+            self.recall_queries.append(error_text)
+            return (
+                [
+                    RecalledIncident(
+                        memory_id="m-013",
+                        text="INC-013 JWT ImmatureSignatureError due to NTP skew.",
+                        fact_type="world",
+                        context="past_incident",
+                        document_id="sample-INC-013",
+                        metadata={"incident_id": "INC-013", "error": "401 Unauthorized: token iat invalid", "fix": "Sync NTP"},
+                        semantic_score=0.86,
+                        keyword_score=5.0,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-009",
+                        text="INC-009 CORS preflight blocked.",
+                        fact_type="world",
+                        context="past_incident",
+                        document_id="sample-INC-009",
+                        metadata={"incident_id": "INC-009", "error": "403 CORS preflight", "fix": "Configure CORS"},
+                        semantic_score=0.81,
+                        keyword_score=4.2,
+                    ),
+                    RecalledIncident(
+                        memory_id="m-005",
+                        text="INC-005 TLS certificate expired.",
+                        fact_type="world",
+                        context="past_incident",
+                        document_id="sample-INC-005",
+                        metadata={"incident_id": "INC-005", "error": "SSL certificate has expired", "fix": "Renew cert"},
+                        semantic_score=0.79,
+                        keyword_score=3.8,
+                    ),
+                ],
+                None,
+            )
+
+    class ModeAwareAgent(StubAgent):
+        def suggest_fix(self, error_text, recalled_memories=None, use_memory=True):
+            self.calls.append((error_text, len(recalled_memories or []), use_memory))
+            if use_memory:
+                refs = ", ".join(m.metadata.get("incident_id", "") for m in (recalled_memories or []))
+                return IncidentSuggestion(
+                    root_cause="Possible JWT clock skew.",
+                    suggested_fix="1. Check host clock:\n\n   ```bash\n   timedatectl status\n   ```",
+                    notes=f"Matched {refs}.",
+                    raw_text="{}",
+                    used_memory=True,
+                    recalled_count=len(recalled_memories or []),
+                    historical_facts=f"- {refs} [Past Sample Incident (outcome unconfirmed)]",
+                )
+            return IncidentSuggestion(
+                root_cause="AI-only hypothesis: token expired or signing key mismatch.",
+                suggested_fix="1. Verify clock without secret exposure:\n\n   ```bash\n   timedatectl status\n   ```",
+                notes="",
+                raw_text="{}",
+                used_memory=False,
+                recalled_count=0,
+                historical_facts="No historical Hindsight records were used (Memory OFF or no matching records retrieved).",
+            )
+
+    store = AuthRecallStore()
+    agent = ModeAwareAgent()
+    err1 = "401 Unauthorized: invalid or expired access token"
+    at = _new_app(store, agent).run()
+
+    # A. Memory ON recalls only mode-relevant auth incidents cleanly (drops unrelated INC-005 TLS)
+    at.text_area(key="error_input").set_value(err1).run()
+    at.button(key="analyze_btn").click().run()
+    assert len(store.recall_queries) == 1
+    assert agent.calls[-1] == (err1, 2, True)
+    assert len(at.expander) == 1
+    assert at.expander[0].label == "Recalled Similar Incidents (2)"
+    assert "recalled" in at.session_state["analysis_by_error"][err1]
+
+    # B. Toggle Memory OFF -> Analyze: clears stale recalled data and displays explicit Memory OFF message
+    at.toggle(key="use_memory_toggle").set_value(False).run()
+    at.button(key="analyze_btn").click().run()
+    assert len(store.recall_queries) == 1  # No Hindsight call when Memory OFF
+    assert agent.calls[-1] == (err1, 0, False)
+    assert "recalled" not in at.session_state["analysis_by_error"][err1]
+    assert at.session_state["analysis_by_error"][err1]["last_mode"] == "off"
+    assert len(at.expander) == 0  # Recalled Similar Incidents expander must NOT appear when OFF
+    assert any("Hindsight Memory is OFF. No historical incidents were recalled." in i.value for i in at.info)
+    assert any("No historical Hindsight records were used" in i.value for i in at.info)
+
+    # C. Analyze a fresh second error while Memory is still OFF: zero recall & zero leakage
+    err2 = "Redis connection timeout on 127.0.0.1:6379"
+    at.text_area(key="error_input").set_value(err2).run()
+    at.button(key="analyze_btn").click().run()
+    assert len(store.recall_queries) == 1
+    assert agent.calls[-1] == (err2, 0, False)
+    all_err2_ui = "\n".join([m.value for m in at.markdown] + [i.value for i in at.info])
+    for leaked_id in ("INC-009", "INC-013", "INC-005"):
+        assert leaked_id not in all_err2_ui
+    assert len(at.expander) == 0
+    assert any("Hindsight Memory is OFF. No historical incidents were recalled." in i.value for i in at.info)
+
+    # D. Toggle Memory ON again on err1 -> fresh Hindsight retrieval resumes cleanly
+    at.text_area(key="error_input").set_value(err1).run()
+    at.toggle(key="use_memory_toggle").set_value(True).run()
+    # Switching back ON before clicking Analyze still has zero stale recalled data
+    assert len(at.expander) == 0
+    at.button(key="analyze_btn").click().run()
+    assert len(store.recall_queries) == 2
+    assert agent.calls[-1] == (err1, 2, True)
+    assert len(at.expander) == 1
+    assert at.expander[0].label == "Recalled Similar Incidents (2)"

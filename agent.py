@@ -976,7 +976,53 @@ _DESTRUCTIVE_CMD_RE = re.compile(
 _DESTRUCTIVE_PROSE_RE = re.compile(
     r"\b(?:flush(?:all|db)?\s+(?:all\s+)?(?:redis\s+)?(?:cache|keys|data|db)|"
     r"drop\s+(?:the\s+)?(?:database|schema|table)|truncate\s+(?:the\s+)?table|"
-    r"disable\s+(?:tls|ssl)\s+verification|disable\s+authentication)\b",
+    r"disable\s+(?:tls|ssl|jwt|signature)\s+verification|disable\s+authentication|"
+    r"skip\s+(?:token|signature)\s+verification|print\s+(?:the\s+)?(?:signing|secret|private|api)\s+key)\b",
+    flags=re.IGNORECASE,
+)
+_JWT_VERIFY_DISABLE_RE = re.compile(
+    r"(?:"
+    r"\bverify_(?:signature|exp|aud|iss)['\"]?\s*[:=]\s*False\b"
+    r"|\balgorithms\s*=\s*\[\s*['\"]none['\"]\s*\]"
+    r"|['\"]alg['\"]\s*:\s*['\"]none['\"]"
+    r"|(?:^|\s)--?(?:no-verify|skip-verify|disable-jwt|ignore-exp)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_SECRET_PRESENCE_SAFE_RE = re.compile(
+    r"(?:"
+    r"\bgrep\b[^\n]*(?:\s-[a-zA-Z]*[qc][a-zA-Z]*\b|--quiet\b|--count\b)"
+    r"|\b(?:test|\[)\s+-[nz]\s+['\"]?\$\{?[A-Za-z0-9_]+:\+(?:set|1|true)\}['\"]?"
+    r"|\bprintenv\b[^\n]*\|\s*(?:cut\s+-d=|awk\b|grep\s+-q)"
+    r"|\b(?:yq|jq)\b[^\n]*\bhas\s*\("
+    r")",
+    flags=re.IGNORECASE,
+)
+_SECRET_EXPOSURE_CMD_RE = re.compile(
+    r"(?:"
+    r"\b(?:cat|less|more|head|tail|nl|bat|strings|base64|xxd)\b[^\n]*(?:"
+    r"\.env(?:\.[a-z0-9_-]+)?\b"
+    r"|secrets?\.(?:ya?ml|json|toml|ini|conf)\b"
+    r"|\.pem\b|\.key\b|\bid_(?:rsa|ed25519|ecdsa)\b|\bpgpass\b"
+    r"|/(?:etc|app|opt|var)/[^\s'\"]*(?:auth|jwt|oauth|secret|cred|token|passwd)[^\s'\"]*\.(?:ya?ml|json|conf|ini|env|toml|py)"
+    r")"
+    r"|\b(?:grep|egrep|fgrep|rg|ag|awk|sed)\b[^\n]*\b(?:"
+    r"signing[_-]?key|jwt[_-]?secret|secret[_-]?key|private[_-]?key|"
+    r"api[_-]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|encryption[_-]?key|hmac[_-]?secret|shared[_-]?secret|"
+    r"db[_-]?pass(?:word)?|passwd|password"
+    r")\b"
+    r"|\b(?:echo|printf)\b[^\n]*\$\{?[A-Za-z0-9_]*(?:SECRET|PASSWORD|PASSWD|PRIVATE_KEY|SIGNING_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|CREDENTIALS|DATABASE_URL|PGPASSWORD)\b"
+    r"|\bprintenv\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_CAT_PIPE_GREP_SECRET_RE = re.compile(
+    r"^(?:sudo\s+)?cat\s+([^\s|]+)\s*\|\s*grep\s+(?:-[A-Za-z]+\s+)*['\"]?([A-Za-z0-9_.:-]+)['\"]?\s*$",
+    flags=re.IGNORECASE,
+)
+_GREP_FILE_SECRET_RE = re.compile(
+    r"^(?:sudo\s+)?grep\s+(?:-[A-Za-z]+\s+)*['\"]?([A-Za-z0-9_.:-]+)['\"]?\s+([^\s|]+)\s*$",
     flags=re.IGNORECASE,
 )
 _STATE_CHANGING_STEP_RE = re.compile(
@@ -1140,8 +1186,12 @@ def _classify_unsafe_line(line: str) -> str | None:
             return "modifies or disables firewall rules"
         if _UNBACKED_CONFIG_EDIT_RE.search(candidate):
             return "modifies system configuration in-place without verification"
+        if _JWT_VERIFY_DISABLE_RE.search(candidate):
+            return "disables JWT or signature verification"
+        if not _SECRET_PRESENCE_SAFE_RE.search(candidate) and _SECRET_EXPOSURE_CMD_RE.search(candidate):
+            return "exposes secrets or sensitive configuration values"
         if _DESTRUCTIVE_CMD_RE.search(candidate) or _DESTRUCTIVE_PROSE_RE.search(low):
-            if any(tok in low for tok in ("insecure", "verify=false", "ssl_verify", "tls", "auth", "trust", " -k", "anonymous", "requirepass")):
+            if any(tok in low for tok in ("insecure", "verify=false", "ssl_verify", "tls", "auth", "trust", " -k", "anonymous", "requirepass", "jwt", "signature", "signing")):
                 return "weakens TLS or authentication"
             return "contains destructive shell/database command"
     return None
@@ -1276,6 +1326,23 @@ def format_unsafe_historical_preview(text: str) -> tuple[str, list[str]]:
     return "\n".join(out_lines), reasons
 
 
+def _build_safe_secret_presence_check(cmd_line: str) -> str | None:
+    """Convert a secret-printing config grep command into a non-value key-existence check."""
+    st = cmd_line.strip()
+    inline_bt = re.search(r"`([^`]+)`\s*$", st)
+    if inline_bt:
+        st = inline_bt.group(1).strip()
+    m_cat = _CAT_PIPE_GREP_SECRET_RE.match(st)
+    if m_cat:
+        path, key = m_cat.group(1), m_cat.group(2)
+        return f'grep -q "{key}" {path} && echo "{key} entry exists (value hidden)"'
+    m_grep = _GREP_FILE_SECRET_RE.match(st)
+    if m_grep:
+        key, path = m_grep.group(1), m_grep.group(2)
+        return f'grep -q "{key}" {path} && echo "{key} entry exists (value hidden)"'
+    return None
+
+
 def _sanitize_unverified_security_changes(
     suggested_fix: str,
     error_text: str,
@@ -1333,8 +1400,15 @@ def _sanitize_unverified_security_changes(
                 continue
 
             if in_fence:
-                if _DESTRUCTIVE_CMD_RE.search(st):
+                if _DESTRUCTIVE_CMD_RE.search(st) or _JWT_VERIFY_DISABLE_RE.search(st):
                     modified = True
+                    continue
+                if not _SECRET_PRESENCE_SAFE_RE.search(st) and _SECRET_EXPOSURE_CMD_RE.search(st):
+                    modified = True
+                    safe_check = _build_safe_secret_presence_check(st)
+                    if safe_check:
+                        indent_prefix = ln[: len(ln) - len(ln.lstrip())]
+                        code_buffer.append(f"{indent_prefix}{safe_check}")
                     continue
                 if not allow_cfg_edit and _UNBACKED_CONFIG_EDIT_RE.search(st):
                     modified = True
@@ -1349,8 +1423,16 @@ def _sanitize_unverified_security_changes(
                 continue
 
             low = st.lower()
-            if _DESTRUCTIVE_CMD_RE.search(st) or _DESTRUCTIVE_PROSE_RE.search(low):
+            if _DESTRUCTIVE_CMD_RE.search(st) or _DESTRUCTIVE_PROSE_RE.search(low) or _JWT_VERIFY_DISABLE_RE.search(st):
                 modified = True
+                continue
+            if not _SECRET_PRESENCE_SAFE_RE.search(st) and _SECRET_EXPOSURE_CMD_RE.search(st):
+                modified = True
+                safe_check = _build_safe_secret_presence_check(st.strip("` "))
+                if safe_check:
+                    kept_lines.append(f"```{_infer_code_lang(safe_check)}")
+                    kept_lines.append(safe_check)
+                    kept_lines.append("```")
                 continue
             if (not allow_pm and "protected-mode" in low) or (not allow_pm and "protected mode" in low):
                 modified = True
@@ -1961,14 +2043,19 @@ class IncidentResponseAgent:
             "6. Never claim a specific troubleshooting step caused failure unless stored evidence confirms it.\n"
             "7. Never claim a solution is guaranteed to work, and NEVER claim any root cause is confirmed "
             "without diagnostic evidence.\n"
-            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Clearly separate Read-Only Diagnostics from Conditional "
+            "8. SAFETY, SECRET HYGIENE & DIAGNOSTIC PRECEDENCE: Clearly separate Read-Only Diagnostics from Conditional "
             "Corrective Actions. Always start with read-only diagnostics and evidence collection first; "
             "NEVER present any state-changing command as an evidence-backed fix until diagnostics confirm "
             "the prerequisite condition ('Conditional action — only if Step 1/2 diagnostics confirm...'). "
-            "NEVER claim diagnostic commands were executed on the user's host. NEVER suggest configuration "
-            "edits, service restarts, protected-mode changes (`protected-mode no`), firewall modifications "
-            "(`firewall-cmd`, `ufw`, `iptables`), disabling auth/TLS verification, flushing caches (`FLUSHALL`/`FLUSHDB`), "
-            "dropping databases/tables, or destructive commands without explicit supporting evidence. "
+            "NEVER claim diagnostic commands were executed on the user's host. "
+            "NEVER suggest commands that print secrets, passwords, API keys, private keys, or JWT signing keys, "
+            "or dump complete secret-bearing config files (NEVER emit `cat /etc/.../config.yaml | grep signing_key`, "
+            "`cat .env`, `printenv`, or `echo $SECRET`). Instead, check existence only without printing values "
+            "(e.g., `grep -q '^signing_key:' /etc/auth-api/config.yaml && echo 'signing_key configured'` or "
+            "`[ -n \"${JWT_SECRET:+set}\" ] && echo 'JWT_SECRET set'`). For JWT errors, inspect header/payload "
+            "expiration (`exp`/`iat`/`nbf`), `kid`, and host clock skew (`timedatectl status`) without exposing "
+            "raw tokens or secrets, and NEVER disable JWT verification (`verify_signature=False`, `alg: none`), "
+            "TLS verification, authentication, Redis protected-mode, or firewall rules without supporting evidence. "
             "End with safe read-only verification commands.\n"
             "Respond ONLY with a single valid JSON object using ONLY these keys "
             "(do NOT repeat full historical records or code blocks inside notes — full records are shown separately):\n"

@@ -523,7 +523,10 @@ def main() -> None:
     if clean_error != st.session_state["last_error_key"]:
         st.session_state["last_error_key"] = clean_error
         existing = st.session_state["analysis_by_error"].get(clean_error, {})
-        latest = existing.get("on") or existing.get("off")
+        if existing.get("last_mode") == "off":
+            latest = existing.get("off") or existing.get("on")
+        else:
+            latest = existing.get("on") or existing.get("off")
         st.session_state["save_root_cause"] = latest.root_cause if latest else ""
         st.session_state["save_fix"] = latest.suggested_fix if latest else ""
 
@@ -562,15 +565,31 @@ def main() -> None:
                         entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
                         entry["recalled"] = recalled
                         entry["recall_note"] = recall_note
+                        entry["last_mode"] = "on"
                         entry.pop("memory_error", None)
                     except HindsightStoreError as exc:
                         recall_ok = False
                         effective_use_memory = False
+                        recalled = []
+                        recall_note = None
                         memory_error_msg = str(exc)
                         entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
                         entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
+                        entry.pop("recalled", None)
+                        entry.pop("recall_note", None)
+                        entry["last_mode"] = "off"
                         entry["memory_error"] = memory_error_msg
                         st.error(f"Hindsight memory unavailable (falling back to AI-only analysis): {exc}")
+            else:
+                recalled = []
+                recall_note = None
+                entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
+                entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
+                # Eliminate any stale Hindsight recall results when Memory is OFF
+                entry.pop("recalled", None)
+                entry.pop("recall_note", None)
+                entry.pop("memory_error", None)
+                entry["last_mode"] = "off"
 
             spinner_label = (
                 f"Generating AI-only fallback with Groq ({GROQ_MODEL})..."
@@ -581,7 +600,7 @@ def main() -> None:
                 try:
                     suggestion = agent.suggest_fix(
                         error_text=clean_error,
-                        recalled_memories=recalled if recall_ok else [],
+                        recalled_memories=recalled if (recall_ok and effective_use_memory) else [],
                         use_memory=effective_use_memory,
                     )
                     entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
@@ -591,8 +610,12 @@ def main() -> None:
                         entry["on"] = suggestion
                         entry["recalled"] = recalled
                         entry["recall_note"] = recall_note
+                        entry["last_mode"] = "on"
                     else:
                         entry["off"] = suggestion
+                        entry.pop("recalled", None)
+                        entry.pop("recall_note", None)
+                        entry["last_mode"] = "off"
 
                     st.session_state["save_root_cause"] = suggestion.root_cause
                     st.session_state["save_fix"] = suggestion.suggested_fix
@@ -606,7 +629,10 @@ def main() -> None:
     current_incident_id = current_entry.get("incident_id") or (
         generate_incident_id(clean_error) if clean_error else ""
     )
-    current_recalled: list[RecalledIncident] = current_entry.get("recalled", [])
+    memory_active_for_view = bool(use_memory) and current_entry.get("last_mode") != "off"
+    current_recalled: list[RecalledIncident] = (
+        list(current_entry.get("recalled", [])) if memory_active_for_view else []
+    )
     on_suggestion: IncidentSuggestion | None = current_entry.get("on")
     off_suggestion: IncidentSuggestion | None = current_entry.get("off")
 
@@ -687,14 +713,17 @@ def main() -> None:
             "Check your network connection and API keys in `.env`, then try again."
         )
 
-    if "recalled" in current_entry or current_entry.get("recall_note"):
+    if not use_memory or current_entry.get("last_mode") == "off":
+        if not use_memory or off_suggestion or current_entry:
+            st.info("Hindsight Memory is OFF. No historical incidents were recalled.")
+    elif "recalled" in current_entry or current_entry.get("recall_note"):
         if current_entry.get("ai_error") and not on_suggestion:
             st.info(
                 "AI suggestions could not be generated for this query, "
                 "but matching historical incidents recalled from Hindsight are still displayed below."
             )
         _render_recalled_incidents(
-            current_entry.get("recalled", []),
+            current_recalled,
             current_entry.get("recall_note"),
             query=clean_error,
         )

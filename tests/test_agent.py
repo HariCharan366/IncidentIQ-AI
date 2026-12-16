@@ -1027,3 +1027,71 @@ def test_unsafe_commands_cannot_bypass_via_markdown_continuations_or_execution_c
     assert "systemctl start redis" in res.suggested_fix.lower()
     assert STATE_CHANGING_STEP_NOTE in res.suggested_fix
     assert "conditional state-changing action — not yet executed" in res.suggested_fix.lower()
+
+
+def test_jwt_and_secret_exposure_commands_blocked_and_safe_diagnostics_preserved():
+    hist_with_secret_dump = (
+        "1. Check auth config secret:\n```bash\ncat /etc/auth-api/config.yaml | grep signing_key\n"
+        "cat /app/.env\necho $JWT_SECRET\njwt.decode(token, options={'verify_signature': False})\n```"
+    )
+    mem_secret = RecalledIncident(
+        memory_id="m-jwt",
+        text="INC-013 JWT verification failed.",
+        fact_type="world",
+        context="past_incident",
+        document_id="sample-INC-013",
+        metadata={
+            "incident_id": "INC-013",
+            "error": "401 Unauthorized: invalid or expired access token",
+            "fix": hist_with_secret_dump,
+        },
+        semantic_score=0.86,
+        keyword_score=5.2,
+    )
+
+    preview, flags = format_unsafe_historical_preview(hist_with_secret_dump)
+    assert any("exposes secrets" in f for f in flags)
+    assert BLOCKED_UNSAFE_COMMAND_PLACEHOLDER in preview
+    for leak in ("cat /etc/auth-api/config.yaml", "cat /app/.env", "echo $JWT_SECRET", "verify_signature"):
+        assert leak not in preview
+
+    prompt_ctx = format_recalled_context([mem_secret], query="401 Unauthorized: invalid or expired access token")
+    assert BLOCKED_UNSAFE_COMMAND_PLACEHOLDER in prompt_ctx
+    for leak in ("cat /etc/auth-api/config.yaml", "cat /app/.env", "echo $JWT_SECRET"):
+        assert leak not in prompt_ctx
+
+    unsafe_llm_reply = (
+        '{"root_cause": "We ran timedatectl and confirmed clock skew. Potential clock skew or signing mismatch.", '
+        '"suggested_fix": "1. Check host clock sync (read-only):\\n```bash\\ntimedatectl status\\n```\\n\\n'
+        '2. Inspect signing key and secrets:\\n```bash\\n'
+        'cat /etc/auth-api/config.yaml | grep signing_key\\n'
+        'cat /app/.env\\nprintenv\\necho $JWT_SECRET\\n```\\n\\n'
+        '3. Check JWT verification disable bypass:\\n```python\\n'
+        'jwt.decode(token, options={\'verify_signature\': False})\\n```\\n\\n'
+        '4. Safely check token kid/exp metadata without printing token:\\n```bash\\n'
+        'grep -q \'^signing_key:\' /etc/auth-api/config.yaml && echo \'signing_key configured\'\\n```\\n\\n'
+        '5. If clock drift confirmed, sync NTP:\\n```bash\\nsystemctl restart chronyd\\n```", '
+        '"ai_hypotheses": "Hypothesis: clock drift or unrotated kid mismatch.", '
+        '"unknown_information": "Diagnostic outputs pending.", '
+        '"notes": "Grounded in INC-013."}'
+    )
+    fake = FakeGroqClient(reply_text=unsafe_llm_reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    res = agent.suggest_fix("401 Unauthorized: invalid or expired access token", [mem_secret], use_memory=True)
+
+    system_msg = fake.calls[0]["messages"][0]["content"]
+    assert "NEVER suggest commands that print secrets" in system_msg
+    assert "verify_signature=False" in system_msg
+
+    fix = res.suggested_fix
+    assert "cat /etc/auth-api/config.yaml" not in fix
+    assert "cat /app/.env" not in fix
+    assert "printenv" not in fix
+    assert "echo $JWT_SECRET" not in fix
+    assert "verify_signature" not in fix
+    # Converted into non-value key-existence check while safe JWT diagnostics stay intact
+    assert 'grep -q "signing_key" /etc/auth-api/config.yaml' in fix
+    assert "value hidden" in fix
+    assert "timedatectl status" in fix
+    assert STATE_CHANGING_STEP_NOTE in fix
+    assert "We ran timedatectl" not in res.root_cause
