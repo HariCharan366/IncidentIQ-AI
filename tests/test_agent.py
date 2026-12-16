@@ -7,7 +7,9 @@ import pytest
 from agent import (
     CONFLICTING_OUTCOME_STATEMENT,
     GROQ_MODEL,
+    MAX_INPUT_ERROR_CHARS,
     OBSERVATION_CONFLICT_STATEMENT,
+    STATE_CHANGING_STEP_NOTE,
     UNCONFIRMED_OBSERVATION_RESOLUTION_STATEMENT,
     UNKNOWN_FAILURE_REASON_STATEMENT,
     GroqAgentError,
@@ -811,3 +813,64 @@ def test_redis_connection_timeout_safety_filter_and_unified_filtered_set():
     pm_error = "redis.exceptions.ResponseError: DENIED Redis is running in protected mode because protected mode is enabled"
     pm_result = agent.suggest_fix(pm_error, raw_memories, use_memory=True)
     assert "protected-mode" in pm_result.suggested_fix.lower()
+
+
+def test_destructive_commands_and_hallucinated_ids_are_stripped_safely():
+    reply = (
+        '{"root_cause": "Redis memory full, similar to fabricated INC-999999.", '
+        '"suggested_fix": ['
+        '"1. Flush all Redis caches:\\nredis-cli FLUSHALL", '
+        '"2. Drop table and delete root dir:\\nDROP TABLE sessions;\\nrm -rf /var/log/*", '
+        '"3. Inspect Redis memory usage first:\\nredis-cli info memory", '
+        '"4. Restart Redis after backing up config:\\nsystemctl restart redis"'
+        '], '
+        '"ai_hypotheses": "Hypothesis matching unstored INC-888888.", '
+        '"notes": "Grounded in INC-002 and fake resolved-000000dead."}'
+    )
+    fake = FakeGroqClient(reply_text=reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    memories = [
+        RecalledIncident(
+            memory_id="m-oom",
+            text="INC-002 Redis OOM maxmemory exhausted.",
+            fact_type="world",
+            document_id="sample-INC-002",
+            metadata={"incident_id": "INC-002", "error": "Redis OOM", "fix": "Set TTL"},
+            semantic_score=0.84,
+            keyword_score=5.2,
+        )
+    ]
+
+    result = agent.suggest_fix("Redis OOM command not allowed", memories, use_memory=True)
+    fix_lower = result.suggested_fix.lower()
+
+    assert "flushall" not in fix_lower
+    assert "drop table" not in fix_lower
+    assert "rm -rf" not in fix_lower
+    assert "redis-cli info memory" in fix_lower
+    assert "systemctl restart redis" in fix_lower
+    assert STATE_CHANGING_STEP_NOTE in result.suggested_fix
+    assert format_suggested_fix(result.suggested_fix) == result.suggested_fix
+
+    for fake_id in ("INC-999999", "INC-888888", "resolved-000000dead"):
+        assert fake_id not in result.root_cause
+        assert fake_id not in result.ai_hypotheses
+        assert fake_id not in result.notes
+    assert "INC-002" in result.notes
+
+
+def test_oversized_error_input_is_truncated_cleanly():
+    reply = (
+        '{"root_cause": "Log flood triggered parser timeout.", '
+        '"suggested_fix": "1. Tail recent errors:\\ntail -n 100 /var/log/app.log", '
+        '"notes": ""}'
+    )
+    fake = FakeGroqClient(reply_text=reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    huge_error = "ERROR heap allocation failed\n" + ("X" * (MAX_INPUT_ERROR_CHARS + 1200))
+
+    result = agent.suggest_fix(huge_error, [], use_memory=False)
+    sent_user_prompt = fake.calls[0]["messages"][1]["content"]
+    assert "...[truncated for analysis]" in sent_user_prompt
+    assert len(sent_user_prompt) < MAX_INPUT_ERROR_CHARS + 600
+    assert result.used_memory is False

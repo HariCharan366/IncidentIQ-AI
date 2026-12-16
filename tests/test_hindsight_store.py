@@ -864,3 +864,80 @@ def test_redis_connection_timeout_filters_unrelated_dedupes_conflicts_and_priori
     assert get_incident_outcome(recalled[0]) is None
     assert len(get_outcome_attempts(recalled[0])) == 2
     assert detect_conflicting_incidents(recalled) == {"INC-ADD52C6B"}
+
+
+def test_malformed_recall_response_and_nan_scores_handled_safely():
+    fake = FakeHindsightClient()
+    fake.next_recall_response = SimpleNamespace(
+        results=[
+            None,
+            SimpleNamespace(
+                id="m-bad",
+                text="",
+                type="world",
+                metadata=["not", "a", "dict"],
+                entities="not-a-list",
+                scores=SimpleNamespace(semantic="NaN", keyword="inf", reranker="oops", final=None),
+            ),
+            SimpleNamespace(
+                id="m-valid",
+                text="Nginx upstream 502 Bad Gateway due to socket timeout.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-004",
+                chunk_id="chunk-not-dict",
+                metadata={"incident_id": "INC-004", "error": "502 Bad Gateway", "fix": "Check upstream"},
+                scores=SimpleNamespace(semantic=0.81, keyword=4.2, reranker=None, final=0.84),
+            ),
+        ],
+        chunks=["unexpected-list-instead-of-dict"],
+    )
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+    recalled, note = store.recall_similar_incidents("502 Bad Gateway: upstream server returned invalid response")
+
+    assert note is None
+    assert len(recalled) == 1
+    assert recalled[0].metadata["incident_id"] == "INC-004"
+    assert recalled[0].chunk_text is None
+
+
+def test_disjoint_failure_mode_filters_low_semantic_postgres_pool_from_postgres_auth():
+    fake = FakeHindsightClient()
+    fake.next_recall_response = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="m-pg-pool",
+                text="INC-001 SQLAlchemy QueuePool limit exceeded connecting to PostgreSQL.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-001",
+                metadata={
+                    "incident_id": "INC-001",
+                    "error": "sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 10 reached",
+                    "fix": "Increase pool_size and max_overflow",
+                },
+                scores=SimpleNamespace(semantic=0.64, keyword=3.1, reranker=None, final=0.72),
+            ),
+            SimpleNamespace(
+                id="m-pg-auth",
+                text="INC-019 PostgreSQL password authentication failed for user app_user.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-019",
+                metadata={
+                    "incident_id": "INC-019",
+                    "error": "FATAL: password authentication failed for user app_user",
+                    "fix": "Verify pg_hba.conf and user password",
+                },
+                scores=SimpleNamespace(semantic=0.79, keyword=5.4, reranker=None, final=0.88),
+            ),
+        ],
+        chunks={},
+    )
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+    recalled, _ = store.recall_similar_incidents(
+        "PostgreSQL authentication failed for user application_user"
+    )
+
+    assert [r.metadata["incident_id"] for r in recalled] == ["INC-019"]
+    assert not any(r.metadata.get("incident_id") == "INC-001" for r in recalled)

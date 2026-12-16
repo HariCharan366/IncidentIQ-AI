@@ -4,6 +4,7 @@ import ast
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+import logging
 import os
 import re
 import time
@@ -30,6 +31,13 @@ MAX_ALLOWED_RETRIES = 5
 DEFAULT_INITIAL_BACKOFF_SECONDS = 0.5
 DEFAULT_MAX_BACKOFF_SECONDS = 15.0
 MAX_PROMPT_FIX_CHARS = 500
+MAX_INPUT_ERROR_CHARS = 8000
+STATE_CHANGING_STEP_NOTE = (
+    "Note (state-changing): Modifies runtime, data, or configuration state — "
+    "verify impact and take a backup before running."
+)
+
+logger = logging.getLogger(__name__)
 
 SAFE_FALLBACK_ROOT_CAUSE = (
     "Could not parse a structured AI root cause from the model response."
@@ -910,6 +918,45 @@ _FIREWALL_MUTATION_CMD_RE = re.compile(
     r"(?:firewall-cmd\s+--(?:add|remove|permanent|reload)|ufw\s+(?:allow|deny|disable|enable)|iptables\s+-[ADIFR]|nft\s+(?:add|delete|flush))",
     flags=re.IGNORECASE,
 )
+_DESTRUCTIVE_CMD_RE = re.compile(
+    r"(?:"
+    r"\bredis-cli\b[^\n]*\b(?:flushall|flushdb|debug\s+segfault)\b"
+    r"|^\s*(?:flushall|flushdb)\s*;?\s*$"
+    r"|\b(?:drop\s+(?:database|schema|table)|truncate\s+table)\b"
+    r"|\brm\s+-(?:[a-zA-Z]*r[a-zA-Z]*|--recursive)\b"
+    r"|\bdd\s+if=[^\n]*\bof=/dev/"
+    r"|(?:curl|wget)[^\n]*(?:\s--insecure\b|\s-k\b)"
+    r"|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0\b"
+    r"|verify\s*=\s*False\b"
+    r"|ssl_verify\s*[:=]\s*false\b"
+    r"|auth[_-]?enabled\s*[:=]\s*false\b"
+    r"|pg_hba\.conf[^\n]*\btrust\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_DESTRUCTIVE_PROSE_RE = re.compile(
+    r"\b(?:flush(?:all|db)?\s+(?:all\s+)?(?:redis\s+)?(?:cache|keys|data|db)|"
+    r"drop\s+(?:the\s+)?(?:database|schema|table)|truncate\s+(?:the\s+)?table|"
+    r"disable\s+(?:tls|ssl)\s+verification|disable\s+authentication)\b",
+    flags=re.IGNORECASE,
+)
+_STATE_CHANGING_STEP_RE = re.compile(
+    r"(?:"
+    r"\bsystemctl\s+(?:restart|reload|start|stop|enable|disable)\b"
+    r"|\bservice\s+[a-zA-Z0-9_.-]+\s+(?:restart|reload|start|stop)\b"
+    r"|\bkubectl\s+(?:apply|delete|scale|rollout\s+restart|patch|set)\b"
+    r"|\bdocker\s+(?:restart|rm|stop|system\s+prune|compose\s+(?:up|restart|down))\b"
+    r"|\bhelm\s+(?:upgrade|install|rollback)\b"
+    r"|\b(?:ALTER\s+(?:SYSTEM|USER|ROLE|DATABASE|TABLE)|GRANT\s+|REVOKE\s+|CONFIG\s+SET)\b"
+    r"|\bsysctl\s+-w\b"
+    r"|\bsed\s+-i\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_INCIDENT_ID_MENTION_RE = re.compile(
+    r"\b(?:INC-[A-Za-z0-9_-]{3,}|resolved-[A-Za-z0-9_-]{3,})\b",
+    flags=re.IGNORECASE,
+)
 _PROTECTED_MODE_EVIDENCE_RE = re.compile(
     r"\bprotected[- ]mode\b|DENIED Redis is running in protected mode",
     flags=re.IGNORECASE,
@@ -918,6 +965,76 @@ _FIREWALL_EVIDENCE_RE = re.compile(
     r"\b(?:firewall|iptables|nftables|ufw|firewalld|blocked by firewall|ehostunreach)\b",
     flags=re.IGNORECASE,
 )
+
+
+def _collect_valid_incident_ids(
+    memories: list[RecalledIncident],
+    error_text: str = "",
+) -> set[str]:
+    valid: set[str] = {m.upper() for m in _INCIDENT_ID_MENTION_RE.findall(error_text or "")}
+    for mem in memories:
+        for raw_ref in (
+            mem.metadata.get("incident_id", ""),
+            mem.document_id,
+            mem.memory_id,
+            mem.text,
+            mem.chunk_text,
+            mem.metadata.get("outcome_history", ""),
+            *mem.matched_facts,
+        ):
+            if not raw_ref:
+                continue
+            valid.update(m.upper() for m in _INCIDENT_ID_MENTION_RE.findall(str(raw_ref)))
+    return valid
+
+
+def _strip_hallucinated_incident_ids(
+    text: str,
+    memories: list[RecalledIncident],
+    error_text: str = "",
+) -> tuple[str, bool]:
+    """Remove fabricated INC-* or resolved-* references absent from retrieved records."""
+    if not text.strip():
+        return "", False
+    valid_ids = _collect_valid_incident_ids(memories, error_text)
+    out_lines: list[str] = []
+    removed_any = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        kept_sentences: list[str] = []
+        for sentence in re.split(r"(?<=[.!?])\s+", line):
+            s = sentence.strip()
+            if not s:
+                continue
+            bad_ids = [
+                m for m in _INCIDENT_ID_MENTION_RE.findall(s) if m.upper() not in valid_ids
+            ]
+            if bad_ids:
+                removed_any = True
+                cleaned = s
+                for bad in dict.fromkeys(bad_ids):
+                    pattern = re.compile(
+                        r",?\s*(?:\b(?:and|or|similar to|matching|from|per|like)\b\s+)*"
+                        r"(?:\b(?:fake|fabricated|unstored|hypothetical)\b\s+)*"
+                        + re.escape(bad),
+                        flags=re.IGNORECASE,
+                    )
+                    cleaned = pattern.sub("", cleaned)
+                cleaned = re.sub(r"\s+([.,;:])", r"\1", cleaned)
+                cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;:-")
+                if cleaned and cleaned[-1] not in ".!?":
+                    cleaned = f"{cleaned}."
+                # Drop only if nothing substantial remains after redacting fabricated IDs
+                meaningful = re.sub(r"[^a-zA-Z0-9]+", "", cleaned)
+                if len(meaningful) >= 10:
+                    kept_sentences.append(cleaned)
+                continue
+            kept_sentences.append(s)
+        if kept_sentences:
+            out_lines.append(" ".join(kept_sentences))
+    return "\n".join(out_lines).strip(), removed_any
 
 
 def _has_security_change_evidence(
@@ -950,12 +1067,10 @@ def _sanitize_unverified_security_changes(
     error_text: str,
     memories: list[RecalledIncident],
 ) -> str:
-    """Remove unsubstantiated recommendations to disable protected-mode or alter firewall rules."""
+    """Remove destructive/unverified security mutations and mark state-changing steps."""
     if not suggested_fix.strip():
         return suggested_fix
     allow_pm, allow_fw = _has_security_change_evidence(error_text, memories)
-    if allow_pm and allow_fw:
-        return suggested_fix
 
     steps = _split_numbered_steps(suggested_fix)
     cleaned_steps: list[str] = []
@@ -1002,6 +1117,9 @@ def _sanitize_unverified_security_changes(
                 continue
 
             if in_fence:
+                if _DESTRUCTIVE_CMD_RE.search(st):
+                    modified = True
+                    continue
                 if not allow_pm and _PROTECTED_MODE_CMD_RE.search(st):
                     modified = True
                     continue
@@ -1012,6 +1130,9 @@ def _sanitize_unverified_security_changes(
                 continue
 
             low = st.lower()
+            if _DESTRUCTIVE_CMD_RE.search(st) or _DESTRUCTIVE_PROSE_RE.search(low):
+                modified = True
+                continue
             if (not allow_pm and "protected-mode" in low) or (not allow_pm and "protected mode" in low):
                 modified = True
                 cleaned_line = re.sub(
@@ -1047,6 +1168,12 @@ def _sanitize_unverified_security_changes(
         if not step_body or re.match(r"^[^:\n]{1,60}:\s*$", step_body):
             modified = True
             continue
+        if (
+            _STATE_CHANGING_STEP_RE.search(step_body)
+            and "state-changing" not in step_body.lower()
+        ):
+            step_body = f"{step_body}\n{STATE_CHANGING_STEP_NOTE}"
+            modified = True
         cleaned_steps.append(step_body)
 
     if not modified:
@@ -1183,16 +1310,19 @@ def _enforce_grounding(
             or "No historical outcome records were retrieved to verify this suggestion."
         )
         clean_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, [])
+        clean_root, _ = _strip_hallucinated_incident_ids(clean_root, [], error_text)
+        clean_notes, _ = _strip_hallucinated_incident_ids(suggestion.notes, [], error_text)
+        clean_hyp, _ = _strip_hallucinated_incident_ids(ai_hypotheses, [], error_text)
         return IncidentSuggestion(
-            root_cause=clean_root or suggestion.root_cause,
+            root_cause=clean_root or SAFE_FALLBACK_ROOT_CAUSE,
             suggested_fix=safe_fix,
-            notes=suggestion.notes,
+            notes=clean_notes,
             raw_text=suggestion.raw_text,
             used_memory=suggestion.used_memory,
             recalled_count=suggestion.recalled_count,
             model=suggestion.model,
             historical_facts=historical_facts,
-            ai_hypotheses=ai_hypotheses,
+            ai_hypotheses=clean_hyp or ai_hypotheses,
             unknown_information=unknown_info,
         )
 
@@ -1242,6 +1372,10 @@ def _enforce_grounding(
     cleaned_notes, notes_had_unsupported = _strip_unsupported_historical_claims(
         suggestion.notes, grouped
     )
+    cleaned_notes, notes_had_bad_id = _strip_hallucinated_incident_ids(
+        cleaned_notes, grouped, error_text
+    )
+    notes_had_unsupported = notes_had_unsupported or notes_had_bad_id
     if should_strip_success_claims:
         cleaned_notes, removed_claim = _strip_unverified_success_claims(
             cleaned_notes,
@@ -1266,16 +1400,19 @@ def _enforce_grounding(
         )
 
     cleaned_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, grouped)
+    cleaned_root, _ = _strip_hallucinated_incident_ids(cleaned_root, grouped, error_text)
     if should_strip_success_claims:
         cleaned_root, _ = _strip_unverified_success_claims(
             cleaned_root,
             strip_observation_confirmations=has_observations,
         )
-    root_cause = cleaned_root or suggestion.root_cause
+    fallback_root, _ = _strip_hallucinated_incident_ids(suggestion.root_cause, grouped, error_text)
+    root_cause = cleaned_root or fallback_root or SAFE_FALLBACK_ROOT_CAUSE
 
     cleaned_hypotheses, _ = _strip_unsupported_historical_claims(
         suggestion.ai_hypotheses, grouped
     )
+    cleaned_hypotheses, _ = _strip_hallucinated_incident_ids(cleaned_hypotheses, grouped, error_text)
     if should_strip_success_claims:
         cleaned_hypotheses, _ = _strip_unverified_success_claims(
             cleaned_hypotheses,
@@ -1519,11 +1656,15 @@ class IncidentResponseAgent:
             f'"{UNKNOWN_FAILURE_REASON_STATEMENT}"\n'
             "6. Never claim a specific troubleshooting step caused failure unless stored evidence confirms it.\n"
             "7. Never claim a solution is guaranteed to work.\n"
-            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Always start with safe, read-only diagnostic commands "
-            "(e.g., checking service status, listening sockets, logs, config settings, connectivity tests) "
-            "before suggesting invasive configuration changes. NEVER recommend disabling Redis protected-mode "
-            "(e.g., protected-mode no) or changing firewall rules (e.g., firewall-cmd --add-port, ufw allow, "
-            "iptables -A/-I) unless the error log or stored failure evidence proves that setting is the cause.\n"
+            "8. SAFETY & DIAGNOSTIC PRECEDENCE: Order remediation steps as: "
+            "(1) read-only diagnostics, (2) evidence collection, (3) root-cause verification, "
+            "(4) low-risk corrective actions (backing up configuration files before editing), and "
+            "(5) post-fix verification. NEVER recommend disabling authentication or TLS/SSL verification, "
+            "disabling Redis protected-mode (e.g., protected-mode no) or changing firewall rules "
+            "(e.g., firewall-cmd --add-port, ufw allow, iptables -A/-I) without evidence, "
+            "flushing caches (FLUSHALL/FLUSHDB), dropping databases/tables, running destructive shell commands "
+            "(such as recursive rm), overwriting config files without backups, or blind service restarts "
+            "without prior diagnosis. Explicitly label steps that alter system state.\n"
             "Respond ONLY with a single valid JSON object using ONLY these keys "
             "(do NOT repeat full historical records — explicitly stored facts are displayed separately by the app):\n"
             '  "root_cause": concise AI-hypothesized root cause for the current error,\n'
@@ -1583,6 +1724,16 @@ class IncidentResponseAgent:
         clean_error = error_text.strip()
         if not clean_error:
             raise GroqAgentError("Please paste an error message before analyzing.")
+        if len(clean_error) > MAX_INPUT_ERROR_CHARS:
+            logger.warning(
+                "Truncating oversized incident error input from %d to %d characters.",
+                len(clean_error),
+                MAX_INPUT_ERROR_CHARS,
+            )
+            clean_error = (
+                clean_error[:MAX_INPUT_ERROR_CHARS].rstrip()
+                + "\n...[truncated for analysis]"
+            )
         if not self.api_key:
             raise GroqAgentError(
                 "GROQ_API_KEY is missing. Add your Groq API key to your .env file."
@@ -1617,14 +1768,22 @@ class IncidentResponseAgent:
                     backoff = min(self.initial_backoff * (2**attempt), self.max_backoff)
                     retry_after = _extract_retry_after_seconds(exc, self.max_backoff)
                     delay = retry_after if retry_after is not None else backoff
+                    logger.warning(
+                        "Groq rate limit hit (attempt %d/%d); retrying in %.2fs.",
+                        attempt + 1,
+                        total_attempts,
+                        delay,
+                    )
                     if delay > 0:
                         self._sleep_fn(delay)
                     continue
-                raise _translate_groq_error(
+                translated = _translate_groq_error(
                     exc,
                     retries_exhausted=_is_rate_limit_error(exc) and self.max_retries > 0,
                     attempts=attempt + 1,
-                ) from exc
+                )
+                logger.warning("Groq analysis failed: %s", translated)
+                raise translated from exc
 
         choices = getattr(completion, "choices", None) or []
         content = ""

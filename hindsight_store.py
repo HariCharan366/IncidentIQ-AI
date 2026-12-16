@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -13,6 +15,8 @@ import aiohttp
 from dotenv import load_dotenv
 from hindsight_client import Hindsight
 from hindsight_client_api import exceptions as hindsight_exceptions
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HINDSIGHT_BASE_URL = "https://api.hindsight.vectorize.io"
 DEFAULT_HINDSIGHT_BANK_ID = "incident-response-bank"
@@ -349,55 +353,111 @@ _GENERIC_QUERY_TERMS = frozenset(
     }
 )
 
-_CONNECTIVITY_MODE_TERMS = frozenset(
-    {
-        "econnrefused",
-        "refused",
-        "timeout",
-        "timeouts",
-        "timed",
-        "unreachable",
-        "connect",
-        "connecting",
-        "connection",
-        "socket",
-        "port",
-        "handshake",
-        "reset",
-        "6379",
-    }
-)
-_MEMORY_MODE_TERMS = frozenset(
-    {
-        "oom",
-        "outofmemory",
-        "outofmemoryerror",
-        "maxmemory",
-        "heap",
-        "memory",
-        "noeviction",
-        "eviction",
-        "oomkilled",
-        "137",
-    }
-)
+_FAILURE_MODE_TAXONOMY: dict[str, frozenset[str]] = {
+    "connectivity_refused": frozenset({"econnrefused", "refused", "6379"}),
+    "connectivity_timeout": frozenset({"timeout", "timeouts", "timed", "deadline", "handshake", "unreachable", "socket", "reset"}),
+    "auth": frozenset({"401", "403", "unauthorized", "forbidden", "authentication", "password", "token", "jwt", "oauth", "pg_hba", "accessdenied", "immature"}),
+    "dns": frozenset({"dns", "coredns", "gaierror", "resolution", "nxdomain", "ndots"}),
+    "ssl_tls": frozenset({"ssl", "tls", "certificate", "cert", "x509", "acme", "certbot"}),
+    "pool_exhaustion": frozenset({"queuepool", "overflow", "pgbouncer", "pool"}),
+    "memory_oom": frozenset({"oom", "outofmemory", "outofmemoryerror", "maxmemory", "heap", "memory", "noeviction", "eviction", "oomkilled", "137"}),
+    "disk_space": frozenset({"space", "disk", "volume", "overlay2", "capacity"}),
+    "http_proxy_502": frozenset({"502", "gateway", "nginx", "gunicorn", "upstream"}),
+    "event_loop_async": frozenset({"uvicorn", "healthz", "coroutine", "awaited", "loop"}),
+    "broker_heartbeat": frozenset({"rabbitmq", "kombu", "heartbeat", "heartbeats", "amqp"}),
+}
+
+_CONNECTIVITY_MODES = frozenset({"connectivity_refused", "connectivity_timeout"})
+
+_TECH_STACK_TAXONOMY: dict[str, frozenset[str]] = {
+    "redis": frozenset({"redis", "6379", "maxmemory", "allkeys", "volatile", "noeviction"}),
+    "postgresql": frozenset({"postgres", "postgresql", "psql", "sqlalchemy", "queuepool", "pgbouncer", "pg_hba", "5432", "pg_stat_activity"}),
+    "nginx": frozenset({"nginx", "gunicorn"}),
+    "uvicorn": frozenset({"uvicorn", "fastapi", "starlette", "asgi"}),
+    "rabbitmq": frozenset({"rabbitmq", "amqp", "kombu", "pika", "5672"}),
+    "kubernetes": frozenset({"kubernetes", "k8s", "kubectl", "coredns", "kube", "crashloopbackoff", "oomkilled", "pod", "pods"}),
+    "jvm": frozenset({"java", "jvm", "outofmemoryerror", "xmx"}),
+    "celery": frozenset({"celery"}),
+}
+
+
+def _extract_tech_stacks(text: str) -> set[str]:
+    words = _extract_mode_tokens(text)
+    stacks: set[str] = set()
+    for stack, keywords in _TECH_STACK_TAXONOMY.items():
+        if words & keywords:
+            stacks.add(stack)
+    return stacks
+
+
+def _has_disjoint_tech_stack(query: str, item: RecalledIncident) -> bool:
+    """Return True when query and candidate explicitly reference mutually exclusive tech stacks."""
+    q_stacks = _extract_tech_stacks(query)
+    if not q_stacks:
+        return False
+    doc_sig = " ".join(
+        [
+            item.metadata.get("error", ""),
+            item.metadata.get("root_cause", ""),
+            item.metadata.get("fix", ""),
+            item.metadata.get("attempted_solution", ""),
+            item.text or "",
+            " ".join(item.entities),
+        ]
+    )
+    d_stacks = _extract_tech_stacks(doc_sig)
+    if not d_stacks:
+        return False
+    return not bool(q_stacks & d_stacks)
 
 
 def _extract_mode_tokens(text: str) -> set[str]:
     expanded = _CAMEL_BOUNDARY_RE.sub(r"\1 \2", text or "")
-    return set(_TOKEN_RE.findall(expanded.lower()))
+    raw_tokens = set(_TOKEN_RE.findall(expanded.lower()))
+    # Include snake_case tokens too (e.g. pg_hba, max_memory)
+    for tok in re.findall(r"[a-z0-9_]{2,}", (text or "").lower()):
+        raw_tokens.add(tok)
+    return raw_tokens
+
+
+def _extract_failure_modes(text: str) -> set[str]:
+    words = _extract_mode_tokens(text)
+    modes: set[str] = set()
+    for mode, keywords in _FAILURE_MODE_TAXONOMY.items():
+        if words & keywords:
+            modes.add(mode)
+    return modes
+
+
+def _has_disjoint_failure_mode(query: str, item: RecalledIncident) -> bool:
+    """Return True when query and low/mid-score candidate belong to clearly disjoint failure modes."""
+    q_modes = _extract_failure_modes(query)
+    if not q_modes:
+        return False
+    doc_sig = " ".join(
+        [
+            item.metadata.get("error", ""),
+            item.metadata.get("root_cause", ""),
+            item.text or "",
+        ]
+    )
+    d_modes = _extract_failure_modes(doc_sig)
+    if not d_modes:
+        return False
+    if q_modes & d_modes:
+        return False
+    # Connection refused and connection timeout are compatible connectivity sub-modes
+    if (q_modes & _CONNECTIVITY_MODES) and (d_modes & _CONNECTIVITY_MODES):
+        return False
+    return True
 
 
 def _mode_alignment_adjustment(query: str | None, item: RecalledIncident) -> float:
-    """Boost memories whose failure mode matches the query (e.g. connectivity vs OOM)."""
+    """Adjust ranking score based on failure-mode match (e.g. connectivity vs OOM)."""
     if not query:
         return 0.0
-    q_words = _extract_mode_tokens(query)
-    if not q_words:
-        return 0.0
-    q_conn = bool(q_words & _CONNECTIVITY_MODE_TERMS)
-    q_mem = bool(q_words & _MEMORY_MODE_TERMS)
-    if q_conn == q_mem:
+    q_modes = _extract_failure_modes(query)
+    if not q_modes:
         return 0.0
 
     doc_err_and_text = " ".join(
@@ -407,21 +467,17 @@ def _mode_alignment_adjustment(query: str | None, item: RecalledIncident) -> flo
             item.text or "",
         ]
     )
-    d_words = _extract_mode_tokens(doc_err_and_text)
-    d_conn = bool(d_words & _CONNECTIVITY_MODE_TERMS)
-    d_mem = bool(d_words & _MEMORY_MODE_TERMS)
+    d_modes = _extract_failure_modes(doc_err_and_text)
+    if not d_modes:
+        return 0.0
 
-    if q_conn and not q_mem:
-        if d_conn and not d_mem:
-            return 0.06
-        if d_mem and not d_conn:
-            return -0.08
-    elif q_mem and not q_conn:
-        if d_mem and not d_conn:
-            return 0.06
-        if d_conn and not d_mem:
-            return -0.08
-    return 0.0
+    if q_modes & d_modes:
+        # Exact failure subtype match (e.g. ECONNREFUSED on ECONNREFUSED, OOM on OOM)
+        return 0.06
+    if (q_modes & _CONNECTIVITY_MODES) and (d_modes & _CONNECTIVITY_MODES):
+        # Cross-connectivity match (e.g. ECONNREFUSED for timeout) beats non-connectivity
+        return 0.04
+    return -0.08
 
 
 def _extract_specific_tokens(text: str) -> set[str]:
@@ -470,7 +526,36 @@ def _passes_relevance_thresholds(
     """Return True when real retrieval scores (and query alignment) indicate relevance."""
     overlap: int | None = None
     if query and item is not None:
+        if _has_disjoint_tech_stack(query, item) and (
+            reranker_score is None or reranker_score < 0.85
+        ):
+            return False
+        q_stacks = _extract_tech_stacks(query)
+        d_stacks = _extract_tech_stacks(
+            " ".join(
+                [
+                    item.metadata.get("error", ""),
+                    item.metadata.get("root_cause", ""),
+                    item.metadata.get("fix", ""),
+                    item.metadata.get("attempted_solution", ""),
+                    item.text or "",
+                    " ".join(item.entities),
+                ]
+            )
+        )
+        if not (q_stacks & d_stacks) and _has_disjoint_failure_mode(query, item) and (
+            reranker_score is None or reranker_score < 0.85
+        ):
+            return False
         overlap = _count_specific_query_overlap(query, item)
+
+    if item is not None and not (
+        (item.text or "").strip()
+        or item.metadata
+        or (item.chunk_text or "").strip()
+        or any(f.strip() for f in item.matched_facts)
+    ):
+        return False
 
     if semantic_score is None and keyword_score is None and reranker_score is None:
         # Graph/filler hits from Hindsight Cloud carry a final_score without semantic or
@@ -495,6 +580,8 @@ def _passes_relevance_thresholds(
     ):
         if overlap is None:
             return True
+        if semantic_score < 0.68 and query and item is not None and _has_disjoint_failure_mode(query, item):
+            return False
         required_overlap = 1 if semantic_score >= 0.68 else 2
         return overlap >= required_overlap
 
@@ -855,6 +942,17 @@ def load_incidents_file(json_path: str | Path) -> list[IncidentRecord]:
     return records
 
 
+def _safe_float(value: Any) -> float | None:
+    """Coerce an optional score to a finite float or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _is_cloud_url(base_url: str) -> bool:
     lowered = base_url.lower()
     return "hindsight.vectorize.io" in lowered or "api.hindsight.ai" in lowered
@@ -864,6 +962,7 @@ def _translate_hindsight_error(action: str, exc: Exception) -> HindsightStoreErr
     """Convert Hindsight SDK and transport exceptions into user-friendly errors."""
     if isinstance(exc, HindsightStoreError):
         return exc
+    logger.warning("Hindsight failure while %s: %s", action, type(exc).__name__)
     if isinstance(
         exc,
         (hindsight_exceptions.UnauthorizedException, hindsight_exceptions.ForbiddenException),
@@ -1029,24 +1128,38 @@ class IncidentMemoryStore:
         except Exception as exc:
             raise _translate_hindsight_error("recalling similar incidents", exc) from exc
 
-        chunks = getattr(response, "chunks", None) or {}
+        raw_chunks = getattr(response, "chunks", None)
+        chunks = raw_chunks if isinstance(raw_chunks, dict) else {}
+        raw_results = getattr(response, "results", None)
+        if raw_results is None or not isinstance(raw_results, (list, tuple)):
+            raw_results = []
         recalled: list[RecalledIncident] = []
-        for item in getattr(response, "results", None) or []:
+        for item in raw_results:
+            if item is None:
+                continue
             chunk_id = getattr(item, "chunk_id", None)
-            chunk_obj = chunks.get(chunk_id) if chunk_id else None
+            chunk_obj = chunks.get(chunk_id) if (chunk_id and isinstance(chunk_id, str)) else None
             chunk_text = getattr(chunk_obj, "text", None) if chunk_obj else None
 
-            raw_metadata = getattr(item, "metadata", None) or {}
-            metadata = {str(k): str(v) for k, v in raw_metadata.items() if v is not None}
+            raw_metadata = getattr(item, "metadata", None)
+            metadata = (
+                {str(k): str(v) for k, v in raw_metadata.items() if v is not None}
+                if isinstance(raw_metadata, dict)
+                else {}
+            )
 
-            raw_entities = getattr(item, "entities", None) or []
-            entities = [str(e) for e in raw_entities]
+            raw_entities = getattr(item, "entities", None)
+            entities = (
+                [str(e) for e in raw_entities if e is not None]
+                if isinstance(raw_entities, (list, tuple))
+                else []
+            )
 
             scores = getattr(item, "scores", None)
-            semantic_score = getattr(scores, "semantic", None) if scores else None
-            keyword_score = getattr(scores, "keyword", None) if scores else None
-            final_score = getattr(scores, "final", None) if scores else None
-            reranker_score = getattr(scores, "reranker", None) if scores else None
+            semantic_score = _safe_float(getattr(scores, "semantic", None)) if scores else None
+            keyword_score = _safe_float(getattr(scores, "keyword", None)) if scores else None
+            final_score = _safe_float(getattr(scores, "final", None)) if scores else None
+            reranker_score = _safe_float(getattr(scores, "reranker", None)) if scores else None
 
             raw_outcome = metadata.get("outcome", "").strip().lower()
             ctx_val = getattr(item, "context", None)
@@ -1063,11 +1176,14 @@ class IncidentMemoryStore:
                 or (getattr(item, "occurred_start", None) if raw_outcome else None)
             )
             outcome_ts_str = str(raw_outcome_ts) if raw_outcome_ts else None
+            text_str = str(getattr(item, "text", "") or "")
+            if not text_str.strip() and not metadata and not (chunk_text or "").strip():
+                continue
 
             recalled.append(
                 RecalledIncident(
                     memory_id=str(getattr(item, "id", "")),
-                    text=str(getattr(item, "text", "")),
+                    text=text_str,
                     fact_type=str(getattr(item, "type", "world")),
                     context=ctx_val,
                     document_id=getattr(item, "document_id", None),

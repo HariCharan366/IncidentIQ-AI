@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 import streamlit as st
@@ -8,6 +9,7 @@ from dotenv import load_dotenv
 
 from agent import (
     GROQ_MODEL,
+    MAX_INPUT_ERROR_CHARS,
     GroqAgentError,
     IncidentResponseAgent,
     IncidentSuggestion,
@@ -47,11 +49,83 @@ def _get_agent() -> IncidentResponseAgent:
 
 
 def _init_session_state() -> None:
-    st.session_state.setdefault("analysis_by_error", {})
-    st.session_state.setdefault("submitted_feedback", {})
-    st.session_state.setdefault("save_root_cause", "")
-    st.session_state.setdefault("save_fix", "")
-    st.session_state.setdefault("last_error_key", "")
+    if not isinstance(st.session_state.get("analysis_by_error"), dict):
+        st.session_state["analysis_by_error"] = {}
+    if not isinstance(st.session_state.get("submitted_feedback"), dict):
+        st.session_state["submitted_feedback"] = {}
+    if not isinstance(st.session_state.get("save_root_cause"), str):
+        st.session_state["save_root_cause"] = ""
+    if not isinstance(st.session_state.get("save_fix"), str):
+        st.session_state["save_fix"] = ""
+    if not isinstance(st.session_state.get("last_error_key"), str):
+        st.session_state["last_error_key"] = ""
+
+
+def _classify_incident_signal(error_text: str) -> tuple[str, str, str]:
+    """Return (service_domain, failure_pattern, severity) deterministically from the error text."""
+    low = error_text.lower()
+    if any(k in low for k in ("redis", "econnrefused 127.0.0.1:6379", ":6379", "maxmemory")):
+        service = "Redis"
+    elif any(k in low for k in ("postgres", "postgresql", "psql", "pg_hba", "sqlalchemy", "pool")):
+        service = "PostgreSQL"
+    elif any(k in low for k in ("nginx", "502", "bad gateway", "upstream")):
+        service = "Nginx / HTTP Gateway"
+    elif any(k in low for k in ("uvicorn", "event loop", "fastapi", "starlette", "asgi")):
+        service = "Uvicorn / ASGI"
+    elif any(k in low for k in ("rabbitmq", "amqp", "heartbeat", "pika", "5672")):
+        service = "RabbitMQ"
+    elif any(k in low for k in ("kubernetes", "crashloopbackoff", "coredns", "kube-dns", "kubectl", "pod")):
+        service = "Kubernetes"
+    elif any(k in low for k in ("ssl", "tls", "certificate", "x509")):
+        service = "TLS / Certificate"
+    elif any(k in low for k in ("401", "403", "unauthorized", "authentication", "jwt", "access token")):
+        service = "Authentication / IAM"
+    elif any(k in low for k in ("no space left on device", "enospc", "disk")):
+        service = "Storage / Disk"
+    elif any(k in low for k in ("name resolution", "nxdomain", "dns", "eai_again")):
+        service = "DNS / Network"
+    elif any(k in low for k in ("outofmemoryerror", "heap space", "oom", "oomkilled")):
+        service = "JVM / Runtime Memory"
+    else:
+        service = "Application Service"
+
+    if any(k in low for k in ("econnrefused", "connection refused")):
+        pattern = "Connection Refused"
+    elif any(k in low for k in ("timeout", "timed out", "etimedout")):
+        pattern = "Timeout"
+    elif any(k in low for k in ("authentication failed", "401", "unauthorized", "invalid or expired access token")):
+        pattern = "Auth / Credential Failure"
+    elif any(k in low for k in ("certificate", "ssl", "x509", "handshake")):
+        pattern = "SSL / TLS Error"
+    elif any(k in low for k in ("name resolution", "coredns", "nxdomain", "eai_again")):
+        pattern = "DNS Resolution Failure"
+    elif any(k in low for k in ("outofmemory", "maxmemory", "oom", "heap space")):
+        pattern = "Memory Exhaustion"
+    elif any(k in low for k in ("pool", "max_connections", "too many clients", "exhausted")):
+        pattern = "Pool / Connection Limit"
+    elif any(k in low for k in ("502", "bad gateway", "upstream")):
+        pattern = "Upstream 502 Failure"
+    elif any(k in low for k in ("event loop", "blocking")):
+        pattern = "Event-Loop Blocking"
+    elif "heartbeat" in low:
+        pattern = "Heartbeat Timeout"
+    elif any(k in low for k in ("no space left", "enospc")):
+        pattern = "Disk Exhaustion"
+    elif "crashloopbackoff" in low:
+        pattern = "Container Crash Loop"
+    else:
+        pattern = "Runtime Error"
+
+    if re.search(
+        r"\b(?:oom|outofmemory|no space left|crashloopbackoff|502|authentication failed|certificate has expired|heartbeat)\b",
+        low,
+    ):
+        severity = "High"
+    elif re.search(r"\b(?:timeout|econnrefused|unauthorized|name resolution|pool)\b", low):
+        severity = "High"
+    else:
+        severity = "Medium"
+    return service, pattern, severity
 
 
 def _feedback_key(incident_id: str, error_text: str, suggested_fix: str) -> str:
@@ -244,6 +318,9 @@ def _render_recalled_incidents(
                             st.code(att.error, language=None)
                         if att.root_cause:
                             st.markdown(f"**Root Cause:** {att.root_cause}")
+                        if att.outcome == "unsuccessful":
+                            reason_txt = att.failure_reason.strip() if att.failure_reason else "Unknown (not recorded)"
+                            st.markdown(f"**Failure Reason:** {reason_txt}")
                         if att.solution:
                             st.markdown(att_fix_heading)
                             st.markdown(format_suggested_fix(att.solution))
@@ -282,6 +359,7 @@ def _render_recalled_incidents(
 
                 err_text = mem.metadata.get("error", "").strip()
                 cause_text = mem.metadata.get("root_cause", "").strip()
+                failure_reason_text = mem.metadata.get("failure_reason", "").strip()
                 fix_text = (
                     mem.metadata.get("attempted_solution")
                     or mem.metadata.get("fix")
@@ -293,6 +371,10 @@ def _render_recalled_incidents(
                     st.code(err_text, language=None)
                 if cause_text:
                     st.markdown(f"**Root Cause:** {cause_text}")
+                if outcome == "unsuccessful":
+                    st.markdown(
+                        f"**Failure Reason:** {failure_reason_text or 'Unknown (not recorded)'}"
+                    )
                 if fix_text:
                     st.markdown(fix_heading)
                     st.markdown(format_suggested_fix(fix_text))
@@ -352,6 +434,11 @@ def main() -> None:
                     st.success(f"Loaded {loaded_count} sample incidents into Hindsight.")
                 except HindsightStoreError as exc:
                     st.error(str(exc))
+        st.divider()
+        st.caption(
+            "Safety Notice: IncidentIQ-AI is an advisory tool. Always run read-only "
+            "diagnostics first and review commands before applying state changes."
+        )
 
     error_text = st.text_area(
         "Paste New Error / Incident Log",
@@ -363,6 +450,11 @@ def main() -> None:
         key="error_input",
     )
     clean_error = error_text.strip()
+    if len(clean_error) > MAX_INPUT_ERROR_CHARS:
+        st.caption(
+            f"Input length is {len(clean_error)} characters; "
+            f"AI analysis truncates logs after {MAX_INPUT_ERROR_CHARS} characters."
+        )
 
     if clean_error != st.session_state["last_error_key"]:
         st.session_state["last_error_key"] = clean_error
@@ -394,6 +486,8 @@ def main() -> None:
             recalled: list[RecalledIncident] = []
             recall_note: str | None = None
             recall_ok = True
+            memory_error_msg: str | None = None
+            effective_use_memory = use_memory
 
             if use_memory:
                 with st.spinner("Recalling similar incidents from Hindsight..."):
@@ -404,35 +498,45 @@ def main() -> None:
                         entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
                         entry["recalled"] = recalled
                         entry["recall_note"] = recall_note
+                        entry.pop("memory_error", None)
                     except HindsightStoreError as exc:
                         recall_ok = False
-                        st.error(str(exc))
-
-            if recall_ok:
-                with st.spinner(f"Generating fix with Groq ({GROQ_MODEL})..."):
-                    try:
-                        suggestion = agent.suggest_fix(
-                            error_text=clean_error,
-                            recalled_memories=recalled,
-                            use_memory=use_memory,
-                        )
+                        effective_use_memory = False
+                        memory_error_msg = str(exc)
                         entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
                         entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
-                        entry.pop("ai_error", None)
-                        if use_memory:
-                            entry["on"] = suggestion
-                            entry["recalled"] = recalled
-                            entry["recall_note"] = recall_note
-                        else:
-                            entry["off"] = suggestion
+                        entry["memory_error"] = memory_error_msg
+                        st.error(f"Hindsight memory unavailable (falling back to AI-only analysis): {exc}")
 
-                        st.session_state["save_root_cause"] = suggestion.root_cause
-                        st.session_state["save_fix"] = suggestion.suggested_fix
-                    except GroqAgentError as exc:
-                        entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
-                        entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
-                        entry["ai_error"] = str(exc)
-                        st.error(f"AI suggestions could not be generated: {exc}")
+            spinner_label = (
+                f"Generating AI-only fallback with Groq ({GROQ_MODEL})..."
+                if not recall_ok
+                else f"Generating fix with Groq ({GROQ_MODEL})..."
+            )
+            with st.spinner(spinner_label):
+                try:
+                    suggestion = agent.suggest_fix(
+                        error_text=clean_error,
+                        recalled_memories=recalled if recall_ok else [],
+                        use_memory=effective_use_memory,
+                    )
+                    entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
+                    entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
+                    entry.pop("ai_error", None)
+                    if effective_use_memory:
+                        entry["on"] = suggestion
+                        entry["recalled"] = recalled
+                        entry["recall_note"] = recall_note
+                    else:
+                        entry["off"] = suggestion
+
+                    st.session_state["save_root_cause"] = suggestion.root_cause
+                    st.session_state["save_fix"] = suggestion.suggested_fix
+                except GroqAgentError as exc:
+                    entry = st.session_state["analysis_by_error"].setdefault(clean_error, {})
+                    entry["incident_id"] = entry.get("incident_id") or generate_incident_id(clean_error)
+                    entry["ai_error"] = str(exc)
+                    st.error(f"AI suggestions could not be generated: {exc}")
 
     current_entry = st.session_state["analysis_by_error"].get(clean_error, {})
     current_incident_id = current_entry.get("incident_id") or (
@@ -441,6 +545,19 @@ def main() -> None:
     current_recalled: list[RecalledIncident] = current_entry.get("recalled", [])
     on_suggestion: IncidentSuggestion | None = current_entry.get("on")
     off_suggestion: IncidentSuggestion | None = current_entry.get("off")
+
+    if clean_error and (current_entry or analyze_clicked):
+        service_label, pattern_label, severity_label = _classify_incident_signal(clean_error)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Detected Service", service_label)
+        m2.metric("Failure Pattern", pattern_label)
+        m3.metric("Estimated Severity", severity_label)
+
+    if current_entry.get("memory_error") and not current_entry.get("on"):
+        st.warning(
+            "Hindsight Cloud recall failed for this incident; displaying AI-only fallback "
+            "without historical memory."
+        )
 
     if on_suggestion and off_suggestion:
         st.divider()
@@ -478,14 +595,32 @@ def main() -> None:
         )
     elif off_suggestion:
         st.divider()
+        fallback_title = (
+            "Suggested Fix (AI-Only Fallback — Memory Unavailable)"
+            if current_entry.get("memory_error")
+            else "Suggested Fix (Memory OFF)"
+        )
         _render_suggestion_card(
-            "Suggested Fix (Memory OFF)",
+            fallback_title,
             off_suggestion,
             mode_key="off",
             clean_error=clean_error,
             incident_id=current_incident_id,
             recalled=[],
             store=store,
+        )
+    elif not clean_error:
+        st.info(
+            "Paste an error message or stack trace above and click "
+            "**Analyze & Suggest Fix** to recall past incidents and diagnose the issue."
+        )
+
+    if current_entry.get("ai_error") and current_entry.get("memory_error") and not (
+        on_suggestion or off_suggestion
+    ):
+        st.warning(
+            "Both Hindsight Memory and Groq AI are currently unavailable. "
+            "Check your network connection and API keys in `.env`, then try again."
         )
 
     if "recalled" in current_entry or current_entry.get("recall_note"):

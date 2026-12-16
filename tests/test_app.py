@@ -716,3 +716,42 @@ def test_redis_connection_timeout_ui_filters_unrelated_dedupes_conflicts_and_ali
         assert unrelated not in all_text
     assert all_text.count("Conflicting Outcomes (Unverified)") == 1
     assert "Verified Successful Solution" not in all_text
+
+
+def test_hindsight_failure_falls_back_to_ai_only_and_combined_failure_handled():
+    store = StubMemoryStore(fail_recall=True)
+    agent = StubAgent(fail=False)
+    at = _new_app(store, agent).run()
+
+    at.text_area(key="error_input").set_value("Redis connection failed: ECONNREFUSED 127.0.0.1:6379").run()
+    at.button(key="analyze_btn").click().run()
+
+    # Displays Hindsight failure clearly, yet still runs AI-only fallback (use_memory=False)
+    assert any("Hindsight memory unavailable" in e.value for e in at.error)
+    assert any("AI-only fallback" in w.value for w in at.warning)
+    assert any(s.value == "Suggested Fix (AI-Only Fallback — Memory Unavailable)" for s in at.subheader)
+    assert agent.calls[-1][2] is False
+    assert [m.value for m in at.metric] == ["Redis", "Connection Refused", "High"]
+
+    # When both Hindsight and Groq fail on a new query, combined failure warning renders cleanly
+    at_both_fail = _new_app(StubMemoryStore(fail_recall=True), StubAgent(fail=True)).run()
+    at_both_fail.text_area(key="error_input").set_value("ssl.SSLCertVerificationError: certificate has expired").run()
+    at_both_fail.button(key="analyze_btn").click().run()
+
+    assert any("Hindsight memory unavailable" in e.value for e in at_both_fail.error)
+    assert any("AI suggestions could not be generated" in e.value for e in at_both_fail.error)
+    assert any("Both Hindsight Memory and Groq AI" in w.value for w in at_both_fail.warning)
+
+
+def test_empty_input_and_corrupted_session_state_handled_cleanly():
+    at = AppTest.from_file(APP_PATH)
+    at.session_state["_memory_store"] = StubMemoryStore()
+    at.session_state["_agent"] = StubAgent()
+    at.session_state["analysis_by_error"] = "corrupted-non-dict"
+    at.session_state["submitted_feedback"] = ["corrupted-list"]
+    at.run()
+
+    assert isinstance(at.session_state["analysis_by_error"], dict)
+    assert isinstance(at.session_state["submitted_feedback"], dict)
+    at.button(key="analyze_btn").click().run()
+    assert any("Please paste an error message before analyzing" in w.value for w in at.warning)
