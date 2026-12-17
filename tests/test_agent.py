@@ -1095,3 +1095,88 @@ def test_jwt_and_secret_exposure_commands_blocked_and_safe_diagnostics_preserved
     assert "timedatectl status" in fix
     assert STATE_CHANGING_STEP_NOTE in fix
     assert "We ran timedatectl" not in res.root_cause
+
+
+def test_grounding_strips_invented_dates_refs_conflicting_resolved_claims_and_misleading_readonly_tags():
+    mixed_memories = [
+        RecalledIncident(
+            memory_id="m-pay",
+            text="PaymentService timeout ERR-PX77 on checkout.",
+            fact_type="world",
+            context="resolved_incident",
+            document_id="resolved-6a0918dd32cd",
+            metadata={"incident_id": "resolved-6a0918dd32cd", "error": "PaymentService timeout", "fix": "Restart PaymentService"},
+            semantic_score=0.81,
+            keyword_score=3.8,
+        ),
+        RecalledIncident(
+            memory_id="m-ok",
+            text="INC-ADD52C6B Redis attempt succeeded.",
+            fact_type="world",
+            context="resolution_feedback_successful",
+            document_id="feedback-successful-c279cae528a4",
+            outcome="successful",
+            outcome_timestamp="2026-12-16T17:17:24Z",
+            metadata={"incident_id": "INC-ADD52C6B", "error": "Redis ECONNREFUSED", "attempted_solution": "Start redis", "outcome": "successful", "outcome_timestamp": "2026-12-16T17:17:24Z"},
+            semantic_score=0.79,
+            keyword_score=3.0,
+        ),
+        RecalledIncident(
+            memory_id="m-fail",
+            text="INC-ADD52C6B Redis attempt failed.",
+            fact_type="world",
+            context="resolution_feedback_unsuccessful",
+            document_id="feedback-unsuccessful-928442bf83e9",
+            outcome="unsuccessful",
+            outcome_timestamp="2026-12-16T16:59:40Z",
+            metadata={"incident_id": "INC-ADD52C6B", "error": "Redis ECONNREFUSED", "attempted_solution": "Start redis", "outcome": "unsuccessful", "outcome_timestamp": "2026-12-16T16:59:40Z"},
+            semantic_score=0.77,
+            keyword_score=2.8,
+        ),
+    ]
+
+    bad_reply = (
+        '{"root_cause": "Seen in ticket-9988 on March 12, 2025. Possible Redis socket timeout pending checks.", '
+        '"suggested_fix": "1. Restart the application (read-only):\\n```bash\\nsystemctl restart redis\\n```\\n\\n'
+        '2. Check Redis listening socket:\\n```bash\\nss -ltnp | grep 6379\\n```\\n\\n'
+        '3. After any changes, re-test connectivity:\\n```bash\\nredis-cli -h 127.0.0.1 -p 6379 ping\\n```", '
+        '"ai_hypotheses": "Similar to ERR-FAKE1 on 2024-05-14, Redis daemon may be hung.", '
+        '"unknown_information": "Host socket stats unknown.", '
+        '"notes": "INC-ADD52C6B was successfully resolved on 2024-08-19. See also resolved-6a0918dd32cd and 17:17Z vs 16:59Z."}'
+    )
+    fake = FakeGroqClient(reply_text=bad_reply)
+    agent = IncidentResponseAgent(api_key="gsk_test", client_factory=lambda **kw: fake)
+    res = agent.suggest_fix("Redis connection timeout while connecting to 127.0.0.1:6379", mixed_memories, use_memory=True)
+
+    # Unrelated PaymentService excluded from Explicitly Stored Facts & prompt & Notes
+    assert "PaymentService" not in res.historical_facts
+    assert "resolved-6a0918dd32cd" not in res.historical_facts
+    assert "resolved-6a0918dd32cd" not in res.notes
+
+    # Invented IDs, dates, and conflicting resolution claims stripped; valid 16:59Z / 17:17Z / INC-ADD52C6B preserved
+    combined_prose = f"{res.root_cause}\n{res.ai_hypotheses}\n{res.notes}"
+    for invented in ("ticket-9988", "March 12, 2025", "ERR-FAKE1", "2024-05-14", "2024-08-19", "was successfully resolved"):
+        assert invented not in combined_prose
+    assert CONFLICTING_OUTCOME_STATEMENT in res.notes
+    assert "17:17Z" in res.notes or "INC-ADD52C6B" in res.notes
+
+    # Restart step NEVER labeled read-only, moved AFTER read-only diagnostics, verification kept last
+    fix_lower = res.suggested_fix.lower()
+    assert "(read-only)" not in fix_lower.split("systemctl restart redis")[0].splitlines()[-2:]
+    assert fix_lower.index("ss -ltnp | grep 6379") < fix_lower.index("systemctl restart redis") < fix_lower.index("redis-cli -h 127.0.0.1 -p 6379 ping")
+    assert STATE_CHANGING_STEP_NOTE in res.suggested_fix
+
+    # No-history run strips fabricated refs/dates cleanly and clearly states no historical records were used
+    no_hist_reply = (
+        '{"root_cause": "Seen in INC-777777 on 2025-01-01. Possible socket hang.", '
+        '"suggested_fix": "1. Inspect logs:\\n```bash\\njournalctl -u app -n 50\\n```", '
+        '"notes": "Related to INC-777777 from 2025-01-01."}'
+    )
+    agent_empty = IncidentResponseAgent(
+        api_key="gsk_test", client_factory=lambda **kw: FakeGroqClient(reply_text=no_hist_reply)
+    )
+    res_empty = agent_empty.suggest_fix("Redis connection timeout", [], use_memory=True)
+    assert "INC-777777" not in res_empty.root_cause
+    assert "2025-01-01" not in res_empty.notes
+    assert "No historical Hindsight records were used" in res_empty.historical_facts
+    assert "No historical Hindsight records were used" in res_empty.notes

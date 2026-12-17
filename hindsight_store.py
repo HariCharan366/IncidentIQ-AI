@@ -379,7 +379,13 @@ _TECH_STACK_TAXONOMY: dict[str, frozenset[str]] = {
     "kubernetes": frozenset({"kubernetes", "k8s", "kubectl", "coredns", "kube", "crashloopbackoff", "oomkilled", "pod", "pods"}),
     "jvm": frozenset({"java", "jvm", "outofmemoryerror", "xmx"}),
     "celery": frozenset({"celery"}),
+    "payment_service": frozenset({"paymentservice", "payment", "payments", "checkout", "px77", "stripe"}),
+    "docker": frozenset({"docker", "overlay2", "dockerfile"}),
 }
+
+_NAMED_SERVICE_RE = re.compile(
+    r"\b[A-Z][a-z0-9]+(?:Service|Gateway|Broker|Controller|Manager|Dashboard|Portal|Engine)\b"
+)
 
 
 def _extract_tech_stacks(text: str) -> set[str]:
@@ -388,6 +394,8 @@ def _extract_tech_stacks(text: str) -> set[str]:
     for stack, keywords in _TECH_STACK_TAXONOMY.items():
         if words & keywords:
             stacks.add(stack)
+    for svc in _NAMED_SERVICE_RE.findall(text or ""):
+        stacks.add(f"svc:{svc.lower()}")
     return stacks
 
 
@@ -403,6 +411,8 @@ def _has_disjoint_tech_stack(query: str, item: RecalledIncident) -> bool:
             item.metadata.get("fix", ""),
             item.metadata.get("attempted_solution", ""),
             item.text or "",
+            item.chunk_text or "",
+            " ".join(item.matched_facts),
             " ".join(item.entities),
         ]
     )
@@ -924,7 +934,7 @@ def format_feedback_content(
         f"Resolution Outcome: {outcome_desc}",
         f"Recorded At: {timestamp}",
         f"Original Incident Error: {error.strip()}",
-        f"Root Cause: {root_cause.strip()}",
+        f"Candidate / Reported Root Cause: {root_cause.strip()}",
         f"Attempted Solution: {attempted_solution.strip()}",
     ]
     if supporting_context.strip():

@@ -153,7 +153,7 @@ def _render_feedback_controls(
     existing = st.session_state["submitted_feedback"].get(fb_key)
     already_submitted = existing is not None
 
-    st.caption(f"Resolution Feedback (Incident `{incident_id}`)")
+    st.caption(f"Resolution Feedback on AI Suggestion (Incident `{incident_id}`)")
     btn_col1, btn_col2 = st.columns(2)
     with btn_col1:
         mark_success = st.button(
@@ -182,7 +182,7 @@ def _render_feedback_controls(
             ref_str = ", ".join(r for r in refs if r) or "none"
             supporting_context = (
                 f"mode={'Memory ON' if suggestion.used_memory else 'Memory OFF'}; "
-                f"recalled_refs={ref_str}"
+                f"recalled_refs={ref_str}; source=ai_suggestion_feedback"
             )
             with st.spinner("Saving resolution feedback to Hindsight..."):
                 try:
@@ -617,6 +617,8 @@ def main() -> None:
                         entry.pop("recall_note", None)
                         entry["last_mode"] = "off"
 
+                    entry["ai_draft_root_cause"] = suggestion.root_cause.strip()
+                    entry["ai_draft_fix"] = suggestion.suggested_fix.strip()
                     st.session_state["save_root_cause"] = suggestion.root_cause
                     st.session_state["save_fix"] = suggestion.suggested_fix
                 except GroqAgentError as exc:
@@ -729,25 +731,51 @@ def main() -> None:
         )
 
     st.divider()
-    st.subheader("Save Resolved Incident to Hindsight")
+    st.subheader("Save Confirmed Resolution to Hindsight")
+    st.caption(
+        "Pre-filled from the AI hypothesis and suggested steps as a starting draft. "
+        "Replace or edit them to record the user-confirmed root cause and actual fix applied."
+    )
     root_cause_input = st.text_area(
-        "Root Cause",
+        "Confirmed Root Cause (edit AI hypothesis before saving)",
         height=90,
         key="save_root_cause",
-        placeholder="Confirmed root cause of this incident...",
+        placeholder="Enter the confirmed root cause verified during investigation...",
     )
     fix_input = st.text_area(
-        "Fix Applied",
+        "Actual Fix Applied (edit suggested steps before saving)",
         height=110,
         key="save_fix",
-        placeholder="Exact fix or commands that resolved this incident...",
+        placeholder="Enter the exact remediation commands or fix actually applied...",
     )
+
+    draft_root = current_entry.get("ai_draft_root_cause", "").strip()
+    draft_fix = current_entry.get("ai_draft_fix", "").strip()
+    is_unedited_ai_draft = bool(
+        clean_error
+        and draft_root
+        and draft_fix
+        and root_cause_input.strip() == draft_root
+        and fix_input.strip() == draft_fix
+    )
+    confirm_unedited = False
+    if is_unedited_ai_draft:
+        confirm_unedited = st.checkbox(
+            "I confirm this AI hypothesis and suggested fix match the verified root cause and applied resolution",
+            value=False,
+            key="confirm_unedited_resolution",
+        )
 
     if st.button("Save this fix", key="save_fix_btn"):
         if not clean_error:
             st.warning("Paste the incident error above before saving.")
         elif not root_cause_input.strip() or not fix_input.strip():
             st.warning("Please fill in both Root Cause and Fix Applied before saving.")
+        elif is_unedited_ai_draft and not confirm_unedited:
+            st.warning(
+                "Fields still match the unverified AI hypothesis and diagnostic suggestion. "
+                "Edit them with your verified root cause and applied fix, or check confirmation above before saving."
+            )
         else:
             with st.spinner("Saving resolved incident to Hindsight..."):
                 try:

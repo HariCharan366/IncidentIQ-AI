@@ -1052,3 +1052,26 @@ def test_memory_on_off_on_isolation_eliminates_stale_recalled_incidents():
     assert agent.calls[-1] == (err1, 2, True)
     assert len(at.expander) == 1
     assert at.expander[0].label == "Recalled Similar Incidents (2)"
+
+
+def test_save_resolution_distinguishes_unedited_ai_hypothesis_from_confirmed_fix():
+    store = StubMemoryStore()
+    agent = StubAgent()
+    at = _new_app(store, agent).run()
+
+    err = "Redis OOM command not allowed"
+    at.text_area(key="error_input").set_value(err).run()
+    at.button(key="analyze_btn").click().run()
+
+    # Clicking "Save this fix" on unedited AI hypothesis + diagnostic steps without confirmation warns & blocks blind save
+    at.button(key="save_fix_btn").click().run()
+    assert store.saved == []
+    assert any("unverified AI hypothesis" in w.value for w in at.warning)
+
+    # Once operator replaces draft with verified root cause and applied remediation, saving succeeds cleanly
+    at.text_area(key="save_root_cause").set_value("Confirmed: session keys had no TTL in prod redis.conf").run()
+    at.text_area(key="save_fix").set_value("Added ex=3600 to all session keys and reloaded config").run()
+    at.button(key="save_fix_btn").click().run()
+    assert len(store.saved) == 1
+    assert store.saved[0][1].startswith("Confirmed:")
+    assert any("resolved-abc123" in s.value for s in at.success)

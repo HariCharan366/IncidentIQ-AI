@@ -996,3 +996,64 @@ def test_redis_timeout_vs_econnrefused_symptom_matching_and_scoring():
     desc = describe_symptom_match(query, rec_refused)
     assert "not an exact match" in desc.lower()
     assert "econnrefused" in desc.lower() and "timeout" in desc.lower()
+
+
+def test_redis_query_rejects_unrelated_payment_service_and_preserves_redis():
+    fake = FakeHindsightClient()
+    fake.next_recall_response = SimpleNamespace(
+        results=[
+            SimpleNamespace(
+                id="m-pay-doc",
+                text="PaymentService experienced checkout request timeouts with error ERR-PX77 upstream handshake failed.",
+                type="world",
+                context="resolved_incident",
+                document_id="resolved-6a0918dd32cd",
+                metadata={
+                    "incident_id": "resolved-6a0918dd32cd",
+                    "source": "user_resolved",
+                    "error": "PaymentService checkout timeouts ERR-PX77",
+                    "fix": "Rotate TLS bundle and restart PaymentService",
+                },
+                scores=SimpleNamespace(semantic=0.81, keyword=4.5, reranker=None, final=0.92),
+            ),
+            SimpleNamespace(
+                id="m-pay-obs",
+                text="PaymentService connection timeouts during checkout gateway call.",
+                type="observation",
+                document_id=None,
+                metadata={},
+                scores=SimpleNamespace(semantic=0.79, keyword=3.2, reranker=None, final=0.90),
+            ),
+            SimpleNamespace(
+                id="m-redis-conn",
+                text="INC-ADD52C6B Redis connection failed: ECONNREFUSED 127.0.0.1:6379.",
+                type="world",
+                context="resolution_feedback_unsuccessful",
+                document_id="feedback-unsuccessful-928442bf83e9",
+                outcome="unsuccessful",
+                metadata={
+                    "incident_id": "INC-ADD52C6B",
+                    "error": "Redis connection failed: ECONNREFUSED 127.0.0.1:6379",
+                    "attempted_solution": "Verify Redis status",
+                    "outcome": "unsuccessful",
+                },
+                scores=SimpleNamespace(semantic=0.76, keyword=4.0, reranker=None, final=0.89),
+            ),
+            SimpleNamespace(
+                id="m-redis-oom",
+                text="INC-002 Redis maxmemory limit reached.",
+                type="world",
+                context="past_incident",
+                document_id="sample-INC-002",
+                metadata={"incident_id": "INC-002", "error": "Redis OOM", "fix": "Add key TTL"},
+                scores=SimpleNamespace(semantic=0.69, keyword=3.6, reranker=None, final=0.80),
+            ),
+        ],
+        chunks={},
+    )
+    store = IncidentMemoryStore(api_key="hs_key", client_factory=lambda **kw: fake)
+    recalled, _ = store.recall_similar_incidents("Redis connection timeout while connecting to 127.0.0.1:6379")
+
+    recalled_ids = [r.metadata.get("incident_id") or r.document_id for r in recalled]
+    assert recalled_ids == ["INC-ADD52C6B", "INC-002"]
+    assert not any("PaymentService" in (r.text or "") for r in recalled)

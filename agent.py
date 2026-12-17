@@ -149,6 +149,8 @@ _UNVERIFIED_SUCCESS_CLAIM_RE = re.compile(
     r"|successful\s+(?:mitigations?|approach(?:es)?|fix(?:es)?|solutions?|remediations?|actions?)"
     r"|proven\s+(?:actions?|steps?|solutions?|fix(?:es)?|remediations?|to\s+resolve|to\s+work)"
     r"|verified\s+(?:solution|fix|steps)"
+    r"|(?:is|was|were|has\s+been)\s+(?:successfully\s+)?resolved"
+    r"|(?:fix|solution|remediation|restart)\s+(?:successfully\s+)?resolved"
     r"|guaranteed\s+to\s+work"
     r")\b",
     flags=re.IGNORECASE,
@@ -1029,17 +1031,48 @@ _STATE_CHANGING_STEP_RE = re.compile(
     r"(?:"
     r"\bsystemctl\s+(?:restart|reload|start|stop|enable|disable)\b"
     r"|\bservice\s+[a-zA-Z0-9_.-]+\s+(?:restart|reload|start|stop)\b"
-    r"|\bkubectl\s+(?:apply|delete|scale|rollout\s+restart|patch|set)\b"
+    r"|\b(?:supervisorctl|pm2|launchctl|monit)\s+(?:restart|reload|start|stop)\b"
+    r"|\bkill(?:all)?\s+-(?:HUP|TERM|KILL|9|15)\b|\bpkill\b"
+    r"|\bkubectl\s+(?:apply|delete|scale|rollout\s+restart|patch|set|edit|replace)\b"
     r"|\bdocker\s+(?:restart|rm|stop|system\s+prune|compose\s+(?:up|restart|down))\b"
     r"|\bhelm\s+(?:upgrade|install|rollback)\b"
-    r"|\b(?:ALTER\s+(?:SYSTEM|USER|ROLE|DATABASE|TABLE)|GRANT\s+|REVOKE\s+|CONFIG\s+SET)\b"
+    r"|\b(?:ALTER\s+(?:SYSTEM|USER|ROLE|DATABASE|TABLE)|GRANT\s+|REVOKE\s+|CONFIG\s+(?:SET|REWRITE))\b"
     r"|\bsysctl\s+-w\b"
-    r"|\bsed\s+-i\b"
+    r"|\bsed\s+-i\b|\btee\s+(?:-a\s+)?/etc/|>{1,2}\s*/etc/"
+    r"|\b(?:firewall-cmd\s+--(?:add|remove|permanent|reload)|ufw\s+(?:allow|deny|disable|enable)|iptables\s+-[ADIFR]|nft\s+(?:add|delete|flush))\b"
+    r"|\b(?:restart(?:ing)?|start(?:ing)?|reload(?:ing)?|stop(?:ping)?)\s+(?:the\s+)?(?:app(?:lication)?|service|server|daemon|worker|pod|container|redis|postgres(?:ql)?|nginx|gunicorn|uvicorn|celery|chronyd|paymentservice)\b"
+    r"|\b(?:edit(?:ing)?|modify(?:ing)?|update|updating|overwrite|overwriting|change|changing)\s+(?:the\s+)?(?:config(?:uration)?(?:\s+file)?|redis\.conf|nginx\.conf|pg_hba\.conf|firewall(?:\s+rules?)?)\b"
     r")",
     flags=re.IGNORECASE,
 )
+_MISLEADING_READONLY_TAG_RE = re.compile(
+    r"\s*[\[(]\s*read[- ]only(?:\s+(?:diagnostics?|checks?|step|action))?\s*[\])]",
+    flags=re.IGNORECASE,
+)
+_MISLEADING_READONLY_PROSE_RE = re.compile(
+    r"\bread[- ]only\s+(?:step|action|restart|fix)\b",
+    flags=re.IGNORECASE,
+)
+_POST_FIX_VERIFY_RE = re.compile(
+    r"\b(?:after\s+(?:any\s+)?changes?|post[- ]fix|re[- ]?test|after\s+restarting|"
+    r"after\s+applying|once\s+(?:restarted|applied|updated)|confirm\s+(?:recovery|the\s+fix|it\s+works))\b",
+    flags=re.IGNORECASE,
+)
 _INCIDENT_ID_MENTION_RE = re.compile(
-    r"\b(?:INC-[A-Za-z0-9_-]{3,}|resolved-[A-Za-z0-9_-]{3,})\b",
+    r"\b(?:INC-[A-Za-z0-9_-]{3,}|resolved-[A-Za-z0-9_-]{3,}|feedback-[A-Za-z0-9_-]{3,}|"
+    r"sample-[A-Za-z0-9_-]{3,}|ticket-[A-Za-z0-9_-]{3,}|case-[A-Za-z0-9_-]{3,}|"
+    r"issue-[A-Za-z0-9_-]{3,}|ERR-[A-Za-z0-9_-]{2,})\b",
+    flags=re.IGNORECASE,
+)
+_DATE_MENTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:19|20)\d{2}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
+    r"|\b\d{1,2}/\d{1,2}/(?:19|20)\d{2}\b"
+    r"|\b\d{2}:\d{2}Z\b"
+    r"|\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\s+\d{1,2}(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b"
+    r")",
     flags=re.IGNORECASE,
 )
 _PROTECTED_MODE_EVIDENCE_RE = re.compile(
@@ -1078,6 +1111,7 @@ def _collect_valid_incident_ids(
             mem.text,
             mem.chunk_text,
             mem.metadata.get("outcome_history", ""),
+            mem.metadata.get("error", ""),
             *mem.matched_facts,
         ):
             if not raw_ref:
@@ -1086,15 +1120,49 @@ def _collect_valid_incident_ids(
     return valid
 
 
+def _collect_valid_dates(
+    memories: list[RecalledIncident],
+    error_text: str = "",
+) -> set[str]:
+    valid: set[str] = set()
+
+    def _add_from(raw: str | None) -> None:
+        if not raw:
+            return
+        for d in _DATE_MENTION_RE.findall(str(raw)):
+            low = d.strip().lower()
+            valid.add(low)
+            iso_date = re.match(r"^((?:19|20)\d{2}-\d{2}-\d{2})", low)
+            if iso_date:
+                valid.add(iso_date.group(1))
+            iso_hm = re.search(r"[t ](\d{2}:\d{2})(?::\d{2})?z$", low)
+            if iso_hm:
+                valid.add(f"{iso_hm.group(1)}z")
+
+    _add_from(error_text)
+    for mem in memories:
+        _add_from(mem.outcome_timestamp)
+        _add_from(mem.text)
+        _add_from(mem.chunk_text)
+        for v in mem.metadata.values():
+            _add_from(v)
+        for f in mem.matched_facts:
+            _add_from(f)
+        for att in get_outcome_attempts(mem):
+            _add_from(att.timestamp)
+    return valid
+
+
 def _strip_hallucinated_incident_ids(
     text: str,
     memories: list[RecalledIncident],
     error_text: str = "",
 ) -> tuple[str, bool]:
-    """Remove fabricated INC-* or resolved-* references absent from retrieved records."""
+    """Remove fabricated incident IDs, references, and dates absent from retrieved records."""
     if not text.strip():
         return "", False
     valid_ids = _collect_valid_incident_ids(memories, error_text)
+    valid_dates = _collect_valid_dates(memories, error_text)
     out_lines: list[str] = []
     removed_any = False
     for raw_line in text.splitlines():
@@ -1109,12 +1177,16 @@ def _strip_hallucinated_incident_ids(
             bad_ids = [
                 m for m in _INCIDENT_ID_MENTION_RE.findall(s) if m.upper() not in valid_ids
             ]
-            if bad_ids:
+            bad_dates = [
+                d for d in _DATE_MENTION_RE.findall(s) if d.strip().lower() not in valid_dates
+            ]
+            bad_tokens = [*bad_ids, *bad_dates]
+            if bad_tokens:
                 removed_any = True
                 cleaned = s
-                for bad in dict.fromkeys(bad_ids):
+                for bad in dict.fromkeys(bad_tokens):
                     pattern = re.compile(
-                        r",?\s*(?:\b(?:and|or|similar to|matching|from|per|like)\b\s+)*"
+                        r",?\s*(?:\b(?:and|or|on|in|from|at|since|around|similar to|matching|per|like)\b\s+)*"
                         r"(?:\b(?:fake|fabricated|unstored|hypothetical)\b\s+)*"
                         + re.escape(bad),
                         flags=re.IGNORECASE,
@@ -1124,7 +1196,6 @@ def _strip_hallucinated_incident_ids(
                 cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;:-")
                 if cleaned and cleaned[-1] not in ".!?":
                     cleaned = f"{cleaned}."
-                # Drop only if nothing substantial remains after redacting fabricated IDs
                 meaningful = re.sub(r"[^a-zA-Z0-9]+", "", cleaned)
                 if len(meaningful) >= 10:
                     kept_sentences.append(cleaned)
@@ -1469,13 +1540,34 @@ def _sanitize_unverified_security_changes(
         if not step_body or re.match(r"^[^:\n]{1,60}:\s*$", step_body):
             modified = True
             continue
-        if (
-            _STATE_CHANGING_STEP_RE.search(step_body)
-            and "state-changing" not in step_body.lower()
-        ):
-            step_body = f"{step_body}\n{STATE_CHANGING_STEP_NOTE}"
-            modified = True
+        if _STATE_CHANGING_STEP_RE.search(step_body):
+            if _MISLEADING_READONLY_TAG_RE.search(step_body):
+                step_body = _MISLEADING_READONLY_TAG_RE.sub("", step_body).strip()
+                modified = True
+            if _MISLEADING_READONLY_PROSE_RE.search(step_body):
+                step_body = _MISLEADING_READONLY_PROSE_RE.sub("state-changing action", step_body)
+                modified = True
+            if "state-changing" not in step_body.lower():
+                step_body = f"{step_body}\n{STATE_CHANGING_STEP_NOTE}"
+                modified = True
         cleaned_steps.append(step_body)
+
+    # Keep read-only diagnostics before conditional state-changing steps and post-fix verification last
+    if len(cleaned_steps) > 1:
+        diag_steps: list[str] = []
+        action_steps: list[str] = []
+        verify_steps: list[str] = []
+        for s_body in cleaned_steps:
+            if _STATE_CHANGING_STEP_RE.search(s_body) or "state-changing" in s_body.lower():
+                action_steps.append(s_body)
+            elif _POST_FIX_VERIFY_RE.search(s_body):
+                verify_steps.append(s_body)
+            else:
+                diag_steps.append(s_body)
+        reordered = [*diag_steps, *action_steps, *verify_steps]
+        if reordered != cleaned_steps:
+            cleaned_steps = reordered
+            modified = True
 
     if not modified:
         return suggested_fix
@@ -1693,9 +1785,16 @@ def _enforce_grounding(
         clean_root, _ = _strip_unsupported_historical_claims(suggestion.root_cause, [])
         clean_root, _ = _strip_hallucinated_incident_ids(clean_root, [], error_text)
         clean_root = _strip_unverified_execution_claims(clean_root)
-        clean_notes, _ = _strip_hallucinated_incident_ids(suggestion.notes, [], error_text)
+
+        clean_notes, _ = _strip_unsupported_historical_claims(suggestion.notes, [])
+        clean_notes, _ = _strip_hallucinated_incident_ids(clean_notes, [], error_text)
         clean_notes = _strip_unverified_execution_claims(_condense_concise_notes(clean_notes))
-        clean_hyp, _ = _strip_hallucinated_incident_ids(ai_hypotheses, [], error_text)
+        if "no historical" not in clean_notes.lower():
+            no_hist_stmt = "No historical Hindsight records were used for this analysis."
+            clean_notes = f"{clean_notes}\n\n{no_hist_stmt}".strip() if clean_notes else no_hist_stmt
+
+        clean_hyp, _ = _strip_unsupported_historical_claims(ai_hypotheses, [])
+        clean_hyp, _ = _strip_hallucinated_incident_ids(clean_hyp, [], error_text)
         clean_hyp = _strip_unverified_execution_claims(clean_hyp)
         return IncidentSuggestion(
             root_cause=clean_root or SAFE_FALLBACK_ROOT_CAUSE,
