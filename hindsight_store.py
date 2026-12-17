@@ -13,6 +13,9 @@ from typing import Any, Callable
 
 import aiohttp
 from dotenv import load_dotenv
+import functools
+from concurrent.futures import ThreadPoolExecutor
+
 from hindsight_client import Hindsight
 from hindsight_client_api import exceptions as hindsight_exceptions
 
@@ -1045,6 +1048,17 @@ def _translate_hindsight_error(action: str, exc: Exception) -> HindsightStoreErr
     return HindsightStoreError(f"Unexpected Hindsight error while {action}: {exc}")
 
 
+def _run_outside_event_loop(method):
+    """Run a Hindsight call in a fresh thread that has no running event loop."""
+
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(method, *args, **kwargs).result()
+
+    return wrapper
+
+
 class IncidentMemoryStore:
     """Thin wrapper over Hindsight Cloud/Server for incident memory operations."""
 
@@ -1095,6 +1109,7 @@ class IncidentMemoryStore:
             timeout=self.timeout,
         )
 
+    @_run_outside_event_loop
     def ensure_bank(self) -> None:
         """Create or update the incident memory bank profile in Hindsight."""
         try:
@@ -1107,6 +1122,7 @@ class IncidentMemoryStore:
         except Exception as exc:
             raise _translate_hindsight_error("initializing memory bank", exc) from exc
 
+    @_run_outside_event_loop
     def load_incidents_from_json(
         self,
         json_path: str | Path,
@@ -1155,6 +1171,7 @@ class IncidentMemoryStore:
         except Exception as exc:
             raise _translate_hindsight_error("loading sample incidents", exc) from exc
 
+    @_run_outside_event_loop
     def recall_similar_incidents(
         self,
         error_text: str,
@@ -1258,6 +1275,7 @@ class IncidentMemoryStore:
         grouped = group_recalled_incidents(recalled, query=query)
         return grouped[:limit] if limit > 0 else grouped, None
 
+    @_run_outside_event_loop
     def save_resolved_incident(
         self,
         error: str,
@@ -1303,6 +1321,7 @@ class IncidentMemoryStore:
         except Exception as exc:
             raise _translate_hindsight_error("saving resolved incident", exc) from exc
 
+    @_run_outside_event_loop
     def save_resolution_feedback(
         self,
         incident_id: str,
