@@ -1,5 +1,7 @@
 # IncidentIQ-AI — Incident Response Agent with Persistent Memory
 
+**Live app:** https://incidentiq--ai.streamlit.app
+
 IncidentIQ-AI is a Python + Streamlit incident triage assistant powered by **Hindsight Cloud** long-term memory (`hindsight-client`) and **Groq** (`openai/gpt-oss-120b`). It recalls relevant past incidents and resolution outcomes, pairs retrieved evidence with safe diagnostic steps, and supports **Memory ON vs Memory OFF** comparison and outcome-based feedback learning.
 
 ---
@@ -185,13 +187,9 @@ Test modules included in `tests/`:
 
 ---
 
-## Screenshots
+## Live Demo
 
-> Interactive browser screenshot capture via Chrome DevTools was unavailable in the offline headless check environment (`DevToolsActivePort` missing). Start the app locally with `streamlit run app.py` and capture the views below after verification:
-
-- `[Placeholder] Main Analysis Dashboard (Memory ON — Signals, Root Cause, Suggested Fix & Grounding Sections)`
-- `[Placeholder] Memory ON vs Memory OFF Side-by-Side Comparison View`
-- `[Placeholder] Recalled Similar Incidents Expander (Conflicting & Unconfirmed Outcomes)`
+Try the app at https://incidentiq--ai.streamlit.app
 
 ---
 
